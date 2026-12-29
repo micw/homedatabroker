@@ -7,16 +7,22 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: rust-build-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   check:
     if: github.event.deleted == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      publish: ${{ steps.branch.outputs.publish }}
     steps:
+      - name: Match the integration branch case-sensitively
+        id: branch
+        run: |
+          if [[ "$GITHUB_REF" == refs/heads/rust/implementation ]]; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
@@ -41,12 +47,13 @@ jobs:
           /usr/bin/python3 tests/solar.py
           /usr/bin/python3 tests/tls.py --mqtt
       - name: Build and verify the image on non-publishing branches
-        if: github.ref != 'refs/heads/rust/implementation'
+        if: steps.branch.outputs.publish != 'true'
         run: .github/build-rust-image
 
   publish:
     needs: check
-    if: github.ref == 'refs/heads/rust/implementation'
+    if: needs.check.outputs.publish == 'true'
+    concurrency: rust-image-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -60,9 +67,12 @@ jobs:
         run: .github/build-rust-image
       - name: Publish only the rust tag
         env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Re-running an old workflow must not roll the moving tag back.
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rust/implementation" --jq .object.sha)
+          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
           image="ghcr.io/${GITHUB_REPOSITORY,,}:rust"
           docker tag homedatabroker:rust "$image"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image"
