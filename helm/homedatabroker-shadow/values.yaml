@@ -1,0 +1,8 @@
+# Set an explicit Rust image. Do not reuse the Java master image.
+image:
+  repository: ""
+  tag: ""
+
+# Choose exactly one. Never pass application configuration in Helm values.
+example: false
+existingSecret: ""  # same namespace, key config.yaml; rotate by changing the name

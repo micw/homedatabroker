@@ -1,0 +1,5 @@
+apiVersion: v2
+name: homedatabroker-shadow
+description: Isolated Rust solar comparison, not an upgrade of the Java chart
+type: application
+version: 0.1.0

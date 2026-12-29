@@ -1,0 +1,26 @@
+sources:
+  - id: solar
+    type: mqtt
+    mqttHost: mqtt.shadow.invalid
+    subscribe:
+      - topics:
+          - solar/+/+/power
+          - solar/+/+/yieldtotal
+          - solar/+/+/yieldday
+          - solar/+/0/frequency
+          - solar/+/0/temperature
+        metric: $(TOPIC:4)
+        labels:
+          type: solar
+          meter: $(TOPIC:2)
+          channel: $(TOPIC:3)
+outputs:
+  - id: shadow
+    type: openmetrics
+    url: https://vm.shadow.invalid/api/v1/import/prometheus
+    metrics:
+      - source: solar.power
+      - source: solar.yieldtotal
+      - source: solar.yieldday
+      - source: solar.frequency
+      - source: solar.temperature

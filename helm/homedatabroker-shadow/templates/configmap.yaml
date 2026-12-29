@@ -1,0 +1,9 @@
+{{- if .Values.example }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-example
+data:
+  config.yaml: |
+    {{- required "missing solar example" (.Files.Get "files/solar.yaml") | nindent 4 }}
+{{- end }}
