@@ -4,10 +4,10 @@ This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rus
 
 ## Solar bridge: MQTT → VictoriaMetrics
 
-The [five-route solar example](helm/homedatabroker-shadow/files/solar.yaml) uses reserved `.invalid` hosts. Validate it offline, then prepare a private copy with a test MQTT broker and an isolated import destination. Do not send shadow samples into the production series. See [parallel operation and rollback](docs/development/shadow.md).
+The [five-route solar example](tests/fixtures/solar.yaml) uses reserved `.invalid` hosts. Validate it offline, then prepare a private copy with a test MQTT broker and an isolated import destination. Do not send shadow samples into the production series. See [parallel operation and rollback](docs/development/shadow.md).
 
 ```sh
-cargo run --locked -- validate --config helm/homedatabroker-shadow/files/solar.yaml
+cargo run --locked -- validate --config tests/fixtures/solar.yaml
 # Only after preparing a local test configuration:
 cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1:8080
 ```

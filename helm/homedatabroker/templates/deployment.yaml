@@ -1,3 +1,12 @@
+{{- if not (kindIs "string" .Values.existingSecret) }}
+{{- fail "existingSecret must be a Secret name" }}
+{{- end }}
+{{- if and .Values.existingSecret (or (gt (len .Values.existingSecret) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .Values.existingSecret))) }}
+{{- fail "invalid existingSecret name" }}
+{{- end }}
+{{- if eq (empty .Values.config) (empty .Values.existingSecret) }}
+{{- fail "provide exactly one of config or existingSecret" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -6,14 +15,20 @@ metadata:
     {{- include "homedatabroker.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  # Do not deliberately overlap two consumers writing the same series.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "homedatabroker.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- $annotations := deepCopy (.Values.podAnnotations | default dict) }}
+      {{- if not .Values.existingSecret }}
+        {{- $_ := set $annotations "confighash" (.Values.config | toYaml | sha256sum) }}
+      {{- end }}
+      {{- with $annotations }}
       annotations:
-        confighash: {{ .Values.config | toYaml | sha1sum | quote }}
-      {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
@@ -23,14 +38,28 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: {{ .Chart.Name }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "set image.tag to a Rust build" .Values.image.tag | toString) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["run", "--config", "/app/config.yaml", "--health-listen", "0.0.0.0:8080"]
+          ports:
+            - name: health
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              port: health
+              path: /health/live
+          readinessProbe:
+            httpGet:
+              port: health
+              path: /health/ready
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -40,8 +69,16 @@ spec:
             readOnly: true
       volumes:
         - name: config
+          {{- if .Values.existingSecret }}
+          secret:
+            secretName: {{ .Values.existingSecret | quote }}
+            items:
+              - key: config.yaml
+                path: config.yaml
+          {{- else }}
           configMap:
             name: {{ include "homedatabroker.fullname" . }}-config
+          {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

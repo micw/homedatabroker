@@ -1,3 +1,4 @@
+{{- if not .Values.existingSecret }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,4 +7,5 @@ metadata:
     {{- include "homedatabroker.labels" . | nindent 4 }}
 data:
   config.yaml: |
-    {{- .Values.config | required "config is required" | toYaml | nindent 4 }}
+    {{- .Values.config | toYaml | nindent 4 }}
+{{- end }}

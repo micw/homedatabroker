@@ -1,40 +1,32 @@
-# Default values for tibber-pulse-reader.
-# This is a YAML-formatted file.
-# Declare variables to be passed into your templates.
-
+# Set exactly one: inline HDB config for non-sensitive values, or a Secret
+# containing the complete document under key config.yaml. Use a new Secret
+# name on rotation: the read-only subPath mount does not hot-reload.
 config: {}
+existingSecret: ""
 
 image:
   repository: ghcr.io/micw/homedatabroker
   pullPolicy: Always
-  tag: master
+  # Select a Rust build explicitly. The historical default was a Java image.
+  tag: ""
 
+imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
-
 podAnnotations: {}
 
-podSecurityContext: {}
-  # fsGroup: 2000
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
 
-securityContext: {}
-  # capabilities:
-  #   drop:
-  #   - ALL
-  # readOnlyRootFilesystem: true
-  # runAsNonRoot: true
-  # runAsUser: 1000
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
 
-#resources:
-  # limits:
-  #   cpu: 100m
-  #   memory: 100Mi
-  # requests:
-  #   cpu: 100m
-  #   memory: 100Mi
-
+resources: {}
 nodeSelector: {}
-
 tolerations: []
-
 affinity: {}

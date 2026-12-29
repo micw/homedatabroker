@@ -1,16 +1,18 @@
 # Solar shadow: local preparation only
 
-Use [the Rust shadow chart](../../helm/homedatabroker-shadow/Chart.yaml) with a **new release name and isolated namespace**, never as an upgrade of the Java release. Leave the [Java chart](../../helm/homedatabroker/Chart.yaml), existing bridge and production settings alone. The following checks do not publish an image, install a chart or contact any MQTT broker or metrics server.
+Use [the regular chart](../../helm/homedatabroker/Chart.yaml) from the Rust branch with a **new release name and isolated namespace**, never as an upgrade of the Java release. The Java chart remains on `master`. Keep the comparison environment, image and target in the deployment repository, not a second chart. The following checks do not publish an image, install a chart or contact any MQTT broker or metrics server.
 
 ## Offline application check and local rendering
 
-From the repository root, with Cargo dependencies cached and Helm 3 with schema validation:
+From the repository root, with Cargo dependencies cached, Helm 3 and Python with PyYAML:
 
 ```sh
-chart=helm/homedatabroker-shadow
-cargo run --offline --locked -- validate --config "$chart/files/solar.yaml"
-helm lint --strict "$chart" -f "$chart/values-example.yaml"
-helm template solar-qa "$chart" -f "$chart/values-example.yaml"
+chart=helm/homedatabroker
+cargo run --offline --locked -- validate --config tests/fixtures/solar.yaml
+python3 tests/chart.py
+# Inline config map: public test data only.
+{ echo 'config:'; sed 's/^/  /' tests/fixtures/solar.yaml; } | \
+  helm template solar-qa "$chart" --set image.tag=shadow-local -f -
 
 # Alternative: reference a pre-existing Secret by name only.
 settings=image.repository=homedatabroker-rust,image.tag=shadow-local,existingSecret=solar-qa-v1
@@ -18,9 +20,9 @@ helm lint --strict "$chart" --set "$settings"
 helm template solar-qa "$chart" --set "$settings"
 ```
 
-Expect one Deployment in both cases. The example alone also renders a ConfigMap: a fixed [five-route fixture](../../helm/homedatabroker-shadow/files/solar.yaml) with `.invalid` endpoints. It is not a working connection. The chart rejects missing or simultaneous config choices, legacy inline `config`, missing image settings and `master`/`latest` tags. Do not bypass schema validation. Verify image provenance separately; a tag cannot prove which binary it contains. The local tag is only for QA; select a unique immutable Rust build tag for each later revision.
+Expect one Deployment in both cases. Inline `config` also renders a ConfigMap. The [five-route test fixture](../../tests/fixtures/solar.yaml) uses `.invalid` endpoints. The chart requires exactly one config source and an explicit `image.tag`; it does not restrict tag names. Verify the repository and pin a Rust build, not the Java `master` image. The local tag is only for QA.
 
-For customized settings use **only** `existingSecret`, without the example values file. Provide one self-contained HDB YAML document in key `config.yaml` in the same namespace. Never place credentials in Helm values, chart files, shell arguments or version control. The Secret must already exist and include that key; there is no fallback. The read-only `subPath` mount does not hot-reload. Rotate by referencing a new versioned Secret name, which changes the Pod template. Retain the previous version for recovery.
+Use `existingSecret` for actual credentials. Provide one self-contained HDB YAML document in key `config.yaml` in the same namespace. Never place credentials in Helm values, chart files, shell arguments or version control. The Secret must already exist and include that key; there is no fallback. The read-only `subPath` mount does not hot-reload. Rotate by referencing a new versioned Secret name, which changes the Pod template. Retain the previous version for recovery.
 
 ## Local image smoke check
 
@@ -29,9 +31,9 @@ The [Dockerfile](../../Dockerfile) builds the locked root binary with the Rust t
 ```sh
 docker build -t homedatabroker-rust:shadow-local .
 # Only this public, credential-free example: allow container UID 10001 to read it.
-chmod 0644 helm/homedatabroker-shadow/files/solar.yaml
+chmod 0644 tests/fixtures/solar.yaml
 docker run --rm --network none --read-only \
-  --mount "type=bind,src=$PWD/helm/homedatabroker-shadow/files/solar.yaml,dst=/app/config.yaml,readonly" \
+  --mount "type=bind,src=$PWD/tests/fixtures/solar.yaml,dst=/app/config.yaml,readonly" \
   homedatabroker-rust:shadow-local validate --config /app/config.yaml
 ```
 

@@ -1,5 +1,0 @@
-# Local render only. Both endpoints in files/solar.yaml are deliberately invalid.
-image:
-  repository: homedatabroker-rust
-  tag: shadow-local
-example: true
