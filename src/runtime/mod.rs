@@ -1,5 +1,8 @@
 //! Local lifecycle for long-lived workers. See ADR 0005.
-use std::{future::Future, io};
+pub mod queue;
+
+use crate::routing::Delivery;
+use std::{collections::HashMap, future::Future, io};
 use tokio::{sync::watch, task::JoinSet};
 
 /// The synchronous CLI only enters Tokio for commands doing actual work.
@@ -12,6 +15,23 @@ pub fn block_on<T>(work: impl Future<Output = T>) -> io::Result<T> {
 
 /// An error denotes a local worker failure. Remote errors belong inside the worker.
 pub type WorkerResult = Result<(), &'static str>;
+
+/// Submit complete acquisition groups without awaiting external work. A dead worker
+/// is fatal, but must not prevent this acquisition reaching the other destinations.
+pub fn dispatch(
+    outputs: &HashMap<String, queue::Sender>,
+    deliveries: Vec<Delivery>,
+) -> WorkerResult {
+    let mut result = Ok(());
+    for Delivery { output_id, batch } in deliveries {
+        match outputs.get(&output_id).map(|tx| tx.try_send(batch)) {
+            Some(Ok(()) | Err(queue::Reject::Full | queue::Reject::Oversize)) => (),
+            Some(Err(queue::Reject::Closed)) => result = Err("output closed"),
+            None => result = Err("unconfigured output"),
+        }
+    }
+    result
+}
 
 /// Own all task handles. No detached tasks and no implicit restart on panic.
 #[derive(Default)]
