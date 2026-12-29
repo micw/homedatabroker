@@ -74,6 +74,23 @@ fn bad_utf8_counts_towards_the_total_input_budget() {
 }
 
 #[test]
+fn only_source_ids_reserve_the_dot() {
+    let input = "sources:\n  - id: roof\n    type: dummy\n    cron: '*/5 * * * * *'\n    metrics: [{id: east.power}]\noutputs: [{id: out.debug, type: console, metrics: [{source: roof.east.power}]}]";
+    validate(input, &[], 0);
+    let invalid = input.replace("id: roof", "id: roof.east");
+    let errors = validate("includes: [solar.yaml]", &[("solar.yaml", &invalid)], 1);
+    assert!(
+        errors.contains("solar.yaml:2:9: sources[0].id:"),
+        "{errors}"
+    );
+    validate(
+        "sources: [{id: roof.east, type: future, enabled: false}]",
+        &[],
+        1,
+    );
+}
+
+#[test]
 fn usage_is_not_a_configuration_error() {
     for args in [
         vec!["validate"],

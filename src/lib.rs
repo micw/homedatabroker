@@ -1,6 +1,7 @@
 //! HomeDataBroker domain types and offline configuration.
 
 pub mod measurement;
+pub mod routing;
 
 use hdb_config::{
     Config, Cursor, Diagnostic, Errors, Record,
@@ -17,6 +18,22 @@ use std::{
 pub struct Plan {
     pub sources: Vec<Component<Dummy>>,
     pub outputs: Vec<Component<Console>>,
+}
+
+impl Plan {
+    /// Compile existing console references separately from structural validation.
+    /// A well-formed reference may name a source that is not active yet.
+    pub fn router(&self) -> Result<routing::Router, String> {
+        let mut router = routing::Router::default();
+        for (i, output) in self.outputs.iter().enumerate() {
+            for (j, metric) in output.config.metrics.iter().enumerate() {
+                let rule = routing::Rule::new(&metric.source)
+                    .map_err(|why| format!("outputs[{i}].metrics[{j}].source: {why}"))?;
+                router.add(&output.id, rule);
+            }
+        }
+        Ok(router)
+    }
 }
 
 pub struct Component<T> {
@@ -176,6 +193,9 @@ impl Loader {
         let type_at = fields.location("type");
         let kind = fields.read::<String>("type", errors);
         let id = fields.read::<String>("id", errors);
+        if section == "sources" && id.as_ref().is_some_and(|id| id.contains('.')) {
+            id_at.error(errors, "source id must not contain '.'");
+        }
         if fields.read_or("enabled", errors, || true) != Some(true) {
             return;
         }

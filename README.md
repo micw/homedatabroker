@@ -12,6 +12,12 @@ Only `dummy` inputs and `console` outputs are currently supported. The command c
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 
+## Routing library
+
+Source IDs cannot contain dots. `mqtt.wetter.temp` selects metric `wetter.temp` of source `mqtt`. `Plan::router()` compiles console references separately from `validate`; it checks the shape of the reference, not whether the source is active. `Router::route` takes one acquisition and returns a batch per matched output without doing I/O.
+
+[Routing rules](docs/adr/0004-routing.md) for future OpenMetrics mappings support an optional `name`, `inheritLabels` (default true), and explicit `labels` that take precedence. These rules can be decoded independently; the CLI does not yet load MQTT or OpenMetrics components.
+
 ## Java reference (not Rust feature claims)
 
 This is a middleware that will be able to read metrics from various sources, transform/aggregate it and write it back to various targets.

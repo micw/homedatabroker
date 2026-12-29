@@ -259,6 +259,25 @@ impl<T: Config> Config for Option<T> {
         T::decode(c, errors).map(Some)
     }
 }
+/// String maps keep the exact spelling of scalar values, e.g. a channel `01`.
+impl Config for BTreeMap<String, String> {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        let fields = c.fields(errors)?;
+        let mut result = BTreeMap::new();
+        let count = fields.entries.len();
+        for (name, (key, value)) in fields.entries {
+            let at = fields.parent.child(
+                value,
+                format!("{}.{}", fields.parent.path, key.diagnostic_key()),
+            );
+            if let Some(text) = at.scalar(errors) {
+                result.insert(name.to_owned(), text.to_owned());
+            }
+        }
+        (result.len() == count).then_some(result)
+    }
+}
+
 impl<T: Config> Config for Vec<T> {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let items = c.items(errors)?;
