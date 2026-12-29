@@ -113,6 +113,56 @@ fn periodic_console_routes_only_selected_metrics_and_exits_cleanly_on_sigterm() 
     assert!(!stdout.contains("dummy.dummy2"), "{stdout}");
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "exercises the real 20-second shutdown deadline"]
+fn blocked_combined_output_cannot_hang_final_reporting() {
+    use std::{io::Write, os::fd::OwnedFd, os::unix::net::UnixStream};
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_homedatabroker"))
+        .args(["run", "--config", "tests/fixtures/dummy-console.yaml"])
+        .stdout(OwnedFd::from(writer.try_clone().unwrap()))
+        .stderr(OwnedFd::from(writer.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    // Observe real startup, then fill the shared stdout/stderr transport before the next tick.
+    let result = (|| -> std::io::Result<()> {
+        reader.read_exact(&mut [0; 1])?;
+        writer.set_nonblocking(true)?;
+        while writer.write(&[0; 4096]).is_ok() {}
+        writer.set_nonblocking(false)?;
+        thread::sleep(Duration::from_secs(3));
+        if !Command::new("kill")
+            .arg("-TERM")
+            .arg(child.id().to_string())
+            .status()?
+            .success()
+        {
+            return Err(std::io::Error::other("SIGTERM failed"));
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(24) {
+            if let Some(status) = child.try_wait()? {
+                if status.code() == Some(1) && start.elapsed() >= Duration::from_secs(19) {
+                    return Ok(());
+                }
+                return Err(std::io::Error::other(format!(
+                    "unexpected exit {status} after {:?}",
+                    start.elapsed()
+                )));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(std::io::Error::other("shutdown exceeded deadline"))
+    })();
+    if child.try_wait().unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.unwrap();
+}
+
 #[test]
 fn rejects_reversed_dummy_range_before_output() {
     let yaml = FIXTURE.replace(

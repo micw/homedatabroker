@@ -59,7 +59,8 @@ fn preflight(plan: &Plan) -> WorkerResult {
 }
 
 /// Start only after the entire local plan and all generator parameters check out.
-pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+/// Return loss diagnostics to the CLI; never block the executor on stderr.
+pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<String, String> {
     preflight(&plan)?;
     let router = Arc::new(plan.router()?);
     let generators = plan
@@ -83,20 +84,20 @@ pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<(), S
     }
     drop(outputs); // Only sources may keep the queues open during shutdown.
     let result = tasks.run(shutdown).await;
+    let mut report = String::new();
     for (id, counters) in stats {
         let s = counters.snapshot();
         if s.dropped_batches != 0 || s.unsent_samples != 0 || s.unknown_samples != 0 {
-            eprintln!(
-                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={}",
-                id.escape_debug(),
-                s.dropped_batches,
-                s.dropped_samples,
-                s.unsent_samples,
-                s.unknown_samples
-            );
+            report.push_str(&format!(
+                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={}\n",
+                id.escape_debug(), s.dropped_batches, s.dropped_samples, s.unsent_samples, s.unknown_samples
+            ));
         }
     }
-    result.map_err(String::from)
+    match result {
+        Ok(()) => Ok(report),
+        Err(reason) => Err(format!("{reason}\n{report}")),
+    }
 }
 
 async fn produce(
