@@ -2,6 +2,10 @@
 
 This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
 
+## Rust branch images
+
+Pushes to `rust/**` run the Rust checks, chart and loopback tests, and a Docker build with an offline smoke test. Only `rust/implementation` publishes to `ghcr.io/micw/homedatabroker:rust`. This is a moving branch tag; no SHA tags, `latest` or automatic deployment. Record the previous image digest before replacing a running release. A new image alone does not roll out an existing pod.
+
 ## Solar bridge: MQTT → VictoriaMetrics
 
 The [five-route solar example](tests/fixtures/solar.yaml) uses reserved `.invalid` hosts. Validate it offline, then prepare a private copy with a test MQTT broker and an isolated import destination. Do not send shadow samples into the production series. See [parallel operation and rollback](docs/development/shadow.md).

@@ -1,0 +1,68 @@
+name: Rust branch build
+
+on:
+  push:
+    branches: ['rust/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust and local MQTT test tools
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup override set stable
+          sudo apt-get update
+          sudo apt-get install -y mosquitto mosquitto-clients python3-paho-mqtt python3-yaml
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Check formatting, Clippy and Rust tests
+        run: ./check
+      - name: Verify the chart, loopback MQTT, HTTP retries and TLS
+        run: |
+          cargo build --locked
+          /usr/bin/python3 tests/chart.py
+          /usr/bin/python3 tests/solar.py
+          /usr/bin/python3 tests/tls.py --mqtt
+      - name: Build and verify the image on non-publishing branches
+        if: github.ref != 'refs/heads/rust/implementation'
+        run: .github/build-rust-image
+
+  publish:
+    needs: check
+    if: github.ref == 'refs/heads/rust/implementation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify the integration image
+        run: .github/build-rust-image
+      - name: Publish only the rust tag
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:rust"
+          docker tag homedatabroker:rust "$image"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
