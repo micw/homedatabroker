@@ -1,0 +1,12 @@
+[package]
+name = "hdb-config"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hdb-config-derive = { path = "../config-derive" }
+saphyr-parser = "0.5"
+
+[lints]
+workspace = true

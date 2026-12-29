@@ -4,8 +4,12 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+hdb-config = { path = "crates/config" }
+
 [workspace]
 resolver = "3"
+members = ["crates/config", "crates/config-derive"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
