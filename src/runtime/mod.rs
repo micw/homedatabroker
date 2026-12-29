@@ -1,0 +1,119 @@
+//! Local lifecycle for long-lived workers. See ADR 0005.
+use std::{future::Future, io};
+use tokio::{sync::watch, task::JoinSet};
+
+/// The synchronous CLI only enters Tokio for commands doing actual work.
+pub fn block_on<T>(work: impl Future<Output = T>) -> io::Result<T> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(work))
+}
+
+/// An error denotes a local worker failure. Remote errors belong inside the worker.
+pub type WorkerResult = Result<(), &'static str>;
+
+/// Own all task handles. No detached tasks and no implicit restart on panic.
+#[derive(Default)]
+pub struct Supervisor {
+    tasks: JoinSet<WorkerResult>,
+    stop: watch::Sender<bool>,
+}
+
+impl Supervisor {
+    /// A source must be cancellation-safe; dropping it closes its producer handles.
+    pub fn source(&mut self, work: impl Future<Output = WorkerResult> + Send + 'static) {
+        let mut stop = self.stop.subscribe();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Ok(()),
+                result = work => result.and(Err("source exited unexpectedly")),
+            }
+        });
+    }
+
+    /// Outputs run until their producers are gone and all accepted work is handled.
+    pub fn output(&mut self, work: impl Future<Output = WorkerResult> + Send + 'static) {
+        let stop = self.stop.subscribe();
+        self.tasks.spawn(async move {
+            work.await?;
+            if *stop.borrow() {
+                Ok(())
+            } else {
+                Err("output exited unexpectedly")
+            }
+        });
+    }
+
+    pub async fn run(mut self, shutdown: impl Future<Output = ()>) -> WorkerResult {
+        if self.tasks.is_empty() {
+            return Err("no workers configured");
+        }
+        let mut result = tokio::select! {
+            biased;
+            done = self.tasks.join_next() => match done {
+                Some(Ok(Err(reason))) => Err(reason),
+                _ => Err("critical worker failed"),
+            },
+            _ = shutdown => Ok(()),
+        };
+        self.stop.send_replace(true);
+        while let Some(done) = self.tasks.join_next().await {
+            result = result.and(done.unwrap_or(Err("critical worker failed")));
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+
+    #[test]
+    fn current_thread_and_no_workers() {
+        block_on(async {
+            assert_eq!(
+                tokio::runtime::Handle::current().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread
+            );
+            assert!(Supervisor::default().run(pending()).await.is_err());
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_senders_and_drains_output() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (signal, stop) = tokio::sync::oneshot::channel();
+        let (flushed, observed) = tokio::sync::oneshot::channel();
+        let mut tasks = Supervisor::default();
+        tasks.output(async move {
+            assert_eq!(rx.recv().await, Some(42));
+            assert_eq!(rx.recv().await, None);
+            flushed.send(()).unwrap();
+            Ok(())
+        });
+        tasks.source(async move {
+            tx.send(42).await.unwrap();
+            signal.send(()).unwrap();
+            pending().await
+        });
+        assert_eq!(tasks.run(async { stop.await.unwrap() }).await, Ok(()));
+        observed.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unexpected_completion_error_and_panic_are_fatal() {
+        let mut tasks = Supervisor::default();
+        tasks.source(async { Ok(()) });
+        assert!(tasks.run(pending()).await.is_err());
+        let mut tasks = Supervisor::default();
+        tasks.output(async { Err("failed") });
+        assert_eq!(tasks.run(pending()).await, Err("failed"));
+        let mut tasks = Supervisor::default();
+        tasks.output(async { panic!("lost worker") });
+        assert!(tasks.run(pending()).await.is_err());
+    }
+}

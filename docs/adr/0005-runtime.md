@@ -1,6 +1,6 @@
 # 0005 — Keep MQTT responsive when an output stalls
 
-**Proposed, not implemented.** First target: the [solar bridge](0004-routing.md). The runtime owns I/O, task lifetime and health. Keep the existing model, router and offline `validate` independent of an async runtime. This PR adds no dependencies or deployment changes.
+**Accepted for incremental implementation.** First target: the [solar bridge](0004-routing.md). The runtime owns I/O, task lifetime and health. Keep the existing model, router and offline `validate` independent of an async runtime. This PR adds no dependencies or deployment changes.
 
 ## Smallest useful runtime
 

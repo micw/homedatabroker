@@ -6,6 +6,11 @@ publish = false
 
 [dependencies]
 hdb-config = { path = "crates/config" }
+# Only the application orchestrates async work; config and routing stay synchronous.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
 resolver = "3"
