@@ -1,0 +1,184 @@
+"""Local ADR 0007 smoke: python3 tests/victoria.py /path/to/victoria-metrics-prod [target/debug/homedatabroker]
+
+Linux amd64: extract victoria-metrics-linux-amd64-v1.156.0.tar.gz from
+https://github.com/VictoriaMetrics/VictoriaMetrics/releases/tag/v1.156.0
+SHA256 54409ea381db0316f0bf6f242c718bc498085eb1eb37520b73526e6d86891601
+The optional broker leg needs Mosquitto 2.x and paho-mqtt.
+"""
+
+import argparse
+import json
+import signal
+import socket
+import subprocess
+import time
+from contextlib import contextmanager
+from http.client import HTTPConnection
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlencode
+
+HOST = '127.0.0.1'
+IMPORT = '/api/v1/import/prometheus'
+NAMES = ['power', 'yieldtotal', 'yieldday', 'frequency', 'temperature']
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+@contextmanager
+def running(directory, *args, stderr=None):
+    process = subprocess.Popen(args, cwd=directory, stderr=stderr)
+    try:
+        yield process
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+
+
+def wait_for(check, *children):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        for child in children:
+            if child.poll() is not None:
+                raise RuntimeError(f'{child.args[0]} exited with {child.returncode}')
+        try:
+            if check():
+                return
+        except ConnectionRefusedError:
+            pass
+        time.sleep(0.1)
+    raise TimeoutError(f'waiting for {check.__name__}')
+
+
+def request(vm, path, body=None):
+    conn = HTTPConnection(HOST, vm, timeout=3)
+    try:
+        conn.request('GET' if body is None else 'POST', path, body,
+                     {'Content-Type': 'text/plain; charset=utf-8'})
+        response = conn.getresponse()
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f'{path}: HTTP {response.status}')
+        return response.read().decode()
+    finally:
+        conn.close()
+
+
+def samples(vm, start, end):
+    # Raw export, not a resampled PromQL range query. Keep multiplicity.
+    request(vm, '/internal/force_flush')
+    query = urlencode({'match[]': '{__name__!=""}', 'start': start, 'end': end})
+    for line in request(vm, '/api/v1/export?' + query).splitlines():
+        row = json.loads(line)
+        for ts, value in zip(row['timestamps'], row['values'], strict=True):
+            yield row['metric'], ts, value
+
+
+def fixed_import(vm):
+    request(vm, IMPORT, 'repeat 42.5 1700000000\nrepeat 43 1700000000\n'
+            'large 9007199254740993 1700000001\n')
+    actual = sorted((m['__name__'], t, v) for m, t, v in samples(vm, 1699999999, 1700000002))
+    expected = [('large', 1700000001000, 2**53), ('repeat', 1700000000000, 42.5),
+                ('repeat', 1700000000000, 43)]
+    if actual != expected:
+        raise AssertionError(actual)
+    print('Raw VM export:', actual)
+
+
+def solar(directory, broker, vm):
+    from paho.mqtt.publish import multiple
+
+    mqtt = port()
+    topics = [f'solar/+/{"0" if name in ("frequency", "temperature") else "+"}/{name}'
+              for name in NAMES]
+    config = directory / 'solar.yaml'
+    config.write_text(f'''sources:
+  - id: solar
+    type: mqtt
+    mqttHost: {HOST}
+    mqttPort: {mqtt}
+    subscribe:
+      - topics: {json.dumps(topics)}
+        metric: $(TOPIC:4)
+        labels:
+          type: solar
+          meter: $(TOPIC:2)
+          channel: $(TOPIC:3)
+outputs:
+  - id: vm
+    type: openmetrics
+    url: http://{HOST}:{vm}{IMPORT}
+    metrics: {json.dumps([{'source': 'solar.' + name} for name in NAMES])}
+''')
+    messages = []
+    expected = []
+    for meter in ['WR17', 'WR18']:
+        for name, channel in zip(NAMES, ['01', '01', '01', '0', '0'], strict=True):
+            value = len(messages) + 0.5
+            messages.append((f'solar/{meter}/{channel}/{name}', str(value), 1, False))
+            expected.append(({'__name__': name, 'meter': meter, 'channel': channel,
+                              'type': 'solar'}, value))
+
+    log = directory / 'mosquitto.log'
+    with log.open('w') as stream, running(directory, 'mosquitto', '-p', str(mqtt), '-v',
+                                         stderr=stream) as server:
+        wait_for(lambda: ' running' in log.read_text(), server)
+        with running(directory, broker, 'run', '--config', config) as hdb:
+            wait_for(lambda: all(topic in log.read_text() for topic in topics), server, hdb)
+            start = int(time.time())
+            signal.alarm(10)  # paho.publish.multiple has no timeout argument.
+            try:
+                multiple(messages, hostname=HOST, port=mqtt)
+            finally:
+                signal.alarm(0)
+            wait_for(lambda: len(list(samples(vm, start, int(time.time()) + 1))) >= len(expected),
+                     server, hdb)
+        if hdb.returncode:
+            raise RuntimeError(f'broker shutdown: {hdb.returncode}')
+        end = int(time.time())
+        actual = list(samples(vm, start, end + 1))
+        for metric, ts, value in actual:
+            if ts % 1000 or not start <= ts // 1000 <= end:
+                raise AssertionError((metric, ts))
+            expected.remove((metric, value))
+        if expected:
+            raise AssertionError(expected)
+        print('Solar samples verified:', len(actual))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('victoria', type=Path)
+    parser.add_argument('broker', nargs='?', type=Path)
+    args = parser.parse_args()
+    binary = args.victoria.resolve()
+    version = subprocess.check_output([binary, '-version'], text=True, timeout=5).strip()
+    if 'tags-v1.156.0-' not in version:
+        raise RuntimeError(version)
+    print(version)
+    vm = port()
+    with TemporaryDirectory() as tmp, running(tmp, binary, f'-httpListenAddr={HOST}:{vm}',
+            '-storageDataPath=data', '-retentionPeriod=10y', '-memory.allowedBytes=128MiB',
+            '-loggerLevel=ERROR') as process:
+        wait_for(lambda: request(vm, '/health'), process)
+        fixed_import(vm)
+        if args.broker:
+            solar(Path(tmp), args.broker.resolve(), vm)
+        counter = 'vm_rows_invalid_total{type="prometheus"} 0'
+        if counter not in request(vm, '/metrics').splitlines():
+            raise AssertionError(f'expected {counter}')
+        print(counter)
+
+
+if __name__ == '__main__':
+    # Unwind process contexts on cancellation or a stalled publisher.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGALRM, signal.default_int_handler)
+    main()

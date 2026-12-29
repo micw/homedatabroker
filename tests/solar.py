@@ -1,0 +1,258 @@
+"""Loopback solar acceptance: python3 tests/solar.py [--binary PATH].
+
+Requires the assembled binary, mosquitto (-v subscription logs), paho-mqtt,
+and POSIX signals. Uses only synthetic config, credentials and measurements.
+"""
+
+import argparse
+import base64
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from time import monotonic, sleep, time
+
+import paho.mqtt.client as mqtt
+
+
+HOST = "127.0.0.1"
+PRIMARY = "/api/v1/import/prometheus?tenant=solar"
+MIRROR = "/mirror"
+AUTH = "Basic " + base64.b64encode(b"sun:synthetic-secret").decode()
+METRICS = """      - source: solar.power
+      - source: solar.yieldtotal
+      - source: solar.yieldday
+      - source: solar.frequency
+      - source: solar.temperature"""
+
+
+def config(port, http):
+    return f"""sources:
+  - id: solar
+    type: mqtt
+    mqttHost: {HOST}
+    mqttPort: {port}
+    subscribe:
+      - topics:
+          - solar/+/+/power
+          - solar/+/+/yieldtotal
+          - solar/+/+/yieldday
+          - solar/+/0/frequency
+        metric: $(TOPIC:4)
+        labels: {{type: solar, meter: '$(TOPIC:2)', channel: '$(TOPIC:3)'}}
+      - topics:
+          - solar/+/0/temperature
+        qos: 1
+        retained: accept
+        metric: $(TOPIC:4)
+        labels: {{type: solar, meter: '$(TOPIC:2)', channel: '$(TOPIC:3)'}}
+outputs:
+  - id: vm
+    type: openmetrics
+    url: http://{HOST}:{http}{PRIMARY}
+    username: sun
+    password: synthetic-secret
+    batch: {{flushInterval: 5s, maxSamples: 2}}
+    metrics:
+{METRICS}
+  - id: mirror
+    type: openmetrics
+    url: http://{HOST}:{http}{MIRROR}
+    username: incomplete
+    batch: {{maxSamples: 1}}
+    metrics:
+{METRICS}
+"""
+
+
+class Collector(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.connection.settimeout(2)
+        size = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(size)
+        with self.server.lock:
+            entries = self.server.posts.setdefault(self.path, [])
+            fail = self.path == PRIMARY and not entries
+            entries.append((monotonic(), self.headers, body))
+        self.send_response(503 if fail else 204)
+        if fail:
+            self.send_header("Retry-After", "2")
+        self.end_headers()
+
+
+def stop(process):
+    if process.poll() is None:
+        process.kill()
+        process.wait(timeout=3)
+
+
+class Solar(unittest.TestCase):
+    binary = "target/debug/homedatabroker"
+
+    def setUp(self):
+        self.deadline = monotonic() + 40
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.server = ThreadingHTTPServer((HOST, 0), Collector)
+        self.server.posts = {PRIMARY: [], MIRROR: []}
+        self.server.lock = threading.Lock()
+        self.addCleanup(self.server.server_close)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.shutdown)
+        with socket.socket() as broker, socket.socket() as health:
+            broker.bind((HOST, 0))
+            health.bind((HOST, 0))
+            self.port = broker.getsockname()[1]
+            self.health = health.getsockname()[1]
+        (self.root / "mosquitto.conf").write_text(
+            f"listener {self.port} {HOST}\nallow_anonymous true\npersistence false\n"
+        )
+        self.yaml = self.root / "solar.yaml"
+        self.yaml.write_text(config(self.port, self.server.server_port))
+        self.app = None
+
+    def launch(self, argv, logfile):
+        # Do not let a developer's proxy settings route the test off loopback.
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        with logfile.open("wb") as log:
+            proc = subprocess.Popen(argv, stdout=log, stderr=log, env=env, cwd=self.root)
+        self.addCleanup(stop, proc)
+        return proc
+
+    def until(self, condition, what, timeout=8):
+        end = min(monotonic() + timeout, self.deadline)
+        while not condition():
+            if self.app and self.app.poll() is not None:
+                self.fail(f"broker exited ({self.app.returncode}): {self.app_log.read_text()[-2000:]}")
+            if monotonic() >= end:
+                self.fail(f"timeout: {what}; POST counts: {self.counts()}")
+            sleep(0.01)
+
+    def counts(self):
+        with self.server.lock:
+            return {k: len(v) for k, v in self.server.posts.items()}
+
+    def mosquitto(self):
+        self.log = self.root / "mqtt.log"
+        proc = self.launch(["mosquitto", "-c", "mosquitto.conf", "-v"], self.log)
+        self.until(lambda: " running" in self.log.read_text(), "Mosquitto startup")
+        client = mqtt.Client(protocol=mqtt.MQTTv311)
+        client.connect(HOST, self.port)
+        self.addCleanup(client.disconnect)
+        self.publisher = client
+        return proc
+
+    def subscribed(self):
+        # A fresh log on restart excludes stale subscriptions; no startup sleep.
+        def ready():
+            log = self.log.read_text()
+            return all(f"solar/{topic} (QoS {qos})" in log for topic, qos in [
+                ("+/+/power", 2), ("+/+/yieldtotal", 2), ("+/+/yieldday", 2),
+                ("+/0/frequency", 2), ("+/0/temperature", 1),
+            ])
+        self.until(ready, "all solar subscriptions at expected QoS", timeout=15)
+
+    def publish(self, topic, payload, retain=False):
+        msg = self.publisher.publish("solar/" + topic, payload, qos=2, retain=retain)
+
+        def acknowledged():
+            self.assertEqual(self.publisher.loop(timeout=0.1), mqtt.MQTT_ERR_SUCCESS)
+            return msg.is_published()
+
+        self.until(acknowledged, f"QoS 2 ack for {topic}", timeout=3)
+
+    def healthy(self):
+        for path in ("/health/live", "/health/ready", "/healthcheck"):
+            client = HTTPConnection(HOST, self.health, timeout=1)
+            try:
+                client.request("GET", path)
+                self.assertEqual(client.getresponse().status, 200, path)
+            finally:
+                client.close()
+
+    def test_solar(self):
+        broker = self.mosquitto()
+        self.publish("OLD/01/power", "999", retain=True)
+        self.publish("WR17/0/temperature", "-3.5", retain=True)
+        self.app_log = self.root / "app.log"
+        start = int(time())
+        self.app = self.launch([
+            str(Path(self.binary).resolve()), "run", "--config", self.yaml,
+            "--health-listen", f"{HOST}:{self.health}",
+        ], self.app_log)
+        self.subscribed()
+        self.until(lambda: self.counts()[MIRROR] >= 1, "accepted retained temperature")
+        self.publish("WR17/01/power", "427.5", retain=True)  # Live RETAIN is not replay.
+        self.until(lambda: self.counts()[PRIMARY] >= 1, "sample-count flush", timeout=3)
+        self.healthy()
+
+        for bad in ("NaN", "1e999", "not-a-number", '{"value":5}', b"\xff", ""):
+            self.publish("INVALID/0/power", bad)
+        self.publish("WR17/1/frequency", "99")  # channel 0 only
+        self.publish("WR18/01/power", "2.5")
+        self.publish("WR17/1/yieldtotal", "9007199254740993")
+        self.publish("WR17/01/yieldday", "0")
+        self.publish("WR17/0/frequency", "5e1")
+        self.until(lambda: self.counts()[MIRROR] >= 6, "mirror during primary outage")
+        self.until(lambda: self.counts()[PRIMARY] >= 4, "retry and backlog drain")
+        primary, mirror = self.server.posts[PRIMARY], self.server.posts[MIRROR]
+        self.assertLess(mirror[5][0], primary[1][0], "blocked independent output")
+        self.assertGreaterEqual(primary[1][0] - primary[0][0], 1.95, "ignored Retry-After")
+        self.assertEqual(primary[0][2], primary[1][2], "retry changed the body")
+
+        self.publisher.disconnect()
+        broker.terminate()
+        broker.wait(timeout=3)
+        self.healthy()
+        self.mosquitto()
+        self.subscribed()
+        self.publish("WR17/01/power", "428.5")
+        self.until(lambda: self.counts()[MIRROR] >= 7, "measurement after resubscribe")
+        self.assertEqual(len(primary), 4, "expected a partial primary batch")
+        self.app.terminate()
+        self.assertEqual(self.app.wait(timeout=3), 0, "SIGTERM must drain before timer")
+        self.assertEqual(self.counts(), {PRIMARY: 5, MIRROR: 7})
+
+        for path, entries in self.server.posts.items():
+            for _, headers, body in entries:
+                self.assertEqual(headers.get_all("Authorization"), [AUTH] if path == PRIMARY else None)
+                self.assertEqual(headers["Content-Type"].lower(), "text/plain; charset=utf-8")
+                self.assertTrue(body.endswith(b"\n"))
+                self.assertNotIn(b"\r", body)
+        self.assertEqual([r[2] for r in primary[1:]], [
+            b"".join(r[2] for r in mirror[i:i+2]) for i in range(0, 7, 2)
+        ])
+        expected = [
+            ("temperature", "WR17", "0", -3.5), ("power", "WR17", "01", 427.5),
+            ("power", "WR18", "01", 2.5), ("yieldtotal", "WR17", "1", 9007199254740993),
+            ("yieldday", "WR17", "01", 0), ("frequency", "WR17", "0", 50),
+            ("power", "WR17", "01", 428.5),
+        ]
+        for (_, _, body), (name, meter, channel, value) in zip(mirror, expected):
+            self.assertEqual(body.count(b"\n"), 1)
+            series, number, stamp = body[:-1].decode().split(" ")
+            self.assertEqual(series, f'{name}{{channel="{channel}",meter="{meter}",type="solar"}}')
+            if name == "yieldtotal":
+                self.assertEqual(number, str(value))  # Not representable as f64.
+            else:
+                self.assertEqual(float(number), value)
+            self.assertTrue(start <= int(stamp) <= int(time()), stamp)
+        diagnostics = self.app_log.read_text()
+        for secret in ("synthetic-secret", AUTH.split()[1], "not-a-number", PRIMARY):
+            self.assertNotIn(secret, diagnostics)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", default=Solar.binary)
+    Solar.binary = parser.parse_args().binary
+    unittest.main(argv=[__file__])
