@@ -61,6 +61,15 @@ fn preflight(plan: &Plan) -> WorkerResult {
 /// Start only after the entire local plan and all generator parameters check out.
 /// Return loss diagnostics to the CLI; never block the executor on stderr.
 pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<String, String> {
+    run_with_probes(plan, shutdown, None).await
+}
+
+/// Bind explicitly when requested. Port-free by default for local configurations.
+pub async fn run_with_probes(
+    plan: Plan,
+    shutdown: impl Future<Output = ()>,
+    address: Option<std::net::SocketAddr>,
+) -> Result<String, String> {
     preflight(&plan)?;
     let router = Arc::new(plan.router()?);
     let generators = plan
@@ -68,6 +77,14 @@ pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<Strin
         .into_iter()
         .map(Generator::new)
         .collect::<Result<Vec<_>, _>>()?;
+    let listener = match address {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|_| "cannot bind health listener")?,
+        ),
+        None => None,
+    };
     let mut tasks = Supervisor::default();
     let mut outputs = HashMap::new();
     let mut stats = Vec::new();
@@ -83,7 +100,15 @@ pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<Strin
         tasks.source(|worker| produce(worker, generator, router.clone(), outputs.clone()));
     }
     drop(outputs); // Only sources may keep the queues open during shutdown.
-    let result = tasks.run(shutdown).await;
+    let result = if let Some(listener) = listener {
+        let health = tasks.health();
+        tokio::select! {
+            status = tasks.run(shutdown) => status,
+            status = super::probes::serve(listener, health) => status,
+        }
+    } else {
+        tasks.run(shutdown).await
+    };
     let mut report = String::new();
     for (id, counters) in stats {
         let s = counters.snapshot();

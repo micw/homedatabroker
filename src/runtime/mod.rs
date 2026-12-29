@@ -2,9 +2,10 @@
 mod dummy;
 pub mod health;
 mod pipeline;
+mod probes;
 pub mod queue;
 
-pub use pipeline::run;
+pub use pipeline::{run, run_with_probes};
 
 use health::{Health, Worker};
 use std::time::Duration;

@@ -2,25 +2,33 @@ use homedatabroker::{Plan, runtime};
 use std::{env, path::Path, process::ExitCode};
 
 #[cfg(unix)]
-async fn run(plan: Plan) -> Result<String, String> {
+async fn run(plan: Plan, address: Option<std::net::SocketAddr>) -> Result<String, String> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
-    runtime::run(plan, async move {
-        tokio::select! {
-            _ = term.recv() => (),
-            _ = interrupt.recv() => (),
-        }
-    })
+    runtime::run_with_probes(
+        plan,
+        async move {
+            tokio::select! {
+                _ = term.recv() => (),
+                _ = interrupt.recv() => (),
+            }
+        },
+        address,
+    )
     .await
 }
 
 #[cfg(windows)]
-async fn run(plan: Plan) -> Result<String, String> {
+async fn run(plan: Plan, address: Option<std::net::SocketAddr>) -> Result<String, String> {
     let mut interrupt = tokio::signal::windows::ctrl_c().map_err(|e| e.to_string())?;
-    runtime::run(plan, async move {
-        interrupt.recv().await;
-    })
+    runtime::run_with_probes(
+        plan,
+        async move {
+            interrupt.recv().await;
+        },
+        address,
+    )
     .await
 }
 
@@ -43,17 +51,27 @@ fn report(text: String) {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let command = (args.next(), args.next(), args.next(), args.next());
-    let (cmd, file) = match command {
-        (Some(cmd), Some(flag), Some(file), None)
-            if (cmd == "validate" || cmd == "run") && flag == "--config" =>
-        {
-            (cmd, file)
+    let usage = || {
+        eprintln!(
+            "Usage: homedatabroker validate --config FILE | run --config FILE [--health-listen IP:PORT]"
+        );
+        ExitCode::from(2)
+    };
+    let (Some(cmd), Some(flag), Some(file)) = (args.next(), args.next(), args.next()) else {
+        return usage();
+    };
+    if !(cmd == "validate" || cmd == "run") || flag != "--config" {
+        return usage();
+    }
+    let address = match (args.next(), args.next(), args.next()) {
+        (None, None, None) => None,
+        (Some(flag), Some(address), None) if cmd == "run" && flag == "--health-listen" => {
+            let Some(addr) = address.to_str().and_then(|s| s.parse().ok()) else {
+                return usage();
+            };
+            Some(addr)
         }
-        _ => {
-            eprintln!("Usage: homedatabroker <validate|run> --config FILE");
-            return ExitCode::from(2);
-        }
+        _ => return usage(),
     };
     let plan = match homedatabroker::load(Path::new(&file)) {
         Ok(plan) => plan,
@@ -72,7 +90,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    match runtime::block_on(run(plan)).unwrap_or_else(|e| Err(e.to_string())) {
+    match runtime::block_on(run(plan, address)).unwrap_or_else(|e| Err(e.to_string())) {
         Ok(summary) => {
             report(summary);
             ExitCode::SUCCESS

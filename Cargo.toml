@@ -9,7 +9,12 @@ hdb-config = { path = "crates/config" }
 # System timezone and historical offsets for human-readable console timestamps.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Only the application orchestrates async work; config and routing stay synchronous.
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "net"] }
+# Minimal HTTP/1 probe server. The exporter uses this same Hyper stack.
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

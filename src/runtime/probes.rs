@@ -1,0 +1,55 @@
+//! Optional, bounded HTTP/1 listener for kubelet. No remote health checks.
+use super::health::Health;
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::{
+    Method, Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use std::{convert::Infallible, time::Duration};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+
+fn response(
+    health: &Health,
+    request: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let state = health.probes();
+    let status = match (request.method(), request.uri().path()) {
+        (&Method::GET, "/health/live" | "/healthcheck") if state.live => StatusCode::OK,
+        (&Method::GET, "/health/ready") if state.ready => StatusCode::OK,
+        (&Method::GET, "/health/live" | "/healthcheck" | "/health/ready") => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => StatusCode::NOT_FOUND,
+    };
+    let text = if status == StatusCode::OK {
+        "OK"
+    } else {
+        "Not available"
+    };
+    let mut reply = Response::new(Full::new(Bytes::from_static(text.as_bytes())));
+    *reply.status_mut() = status;
+    Ok(reply)
+}
+
+pub(super) async fn serve(listener: TcpListener, health: Health) -> Result<(), &'static str> {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(done) = clients.join_next(), if !clients.is_empty() => {
+                done.map_err(|_| "health handler failed")?;
+            }
+            accepted = listener.accept(), if clients.len() < 32 => {
+                let (stream, _) = accepted.map_err(|_| "health listener failed")?;
+                let state = health.clone();
+                clients.spawn(async move {
+                    let service = service_fn(move |request| std::future::ready(response(&state, request)));
+                    let connection = http1::Builder::new().keep_alive(false).max_headers(32).max_buf_size(8192)
+                        .serve_connection(TokioIo::new(stream), service);
+                    // A client disconnect or slow request is not a worker failure.
+                    let _ = timeout(Duration::from_secs(3), connection).await;
+                });
+            }
+        }
+    }
+}
