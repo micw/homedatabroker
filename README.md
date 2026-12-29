@@ -1,5 +1,9 @@
 # HomeDataBroker
 
+This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
+
+## Java reference (not Rust feature claims)
+
 This is a middleware that will be able to read metrics from various sources, transform/aggregate it and write it back to various targets.
 
 This project is in an early stage. My plan is to consolidate several of my similar projects into this one.
