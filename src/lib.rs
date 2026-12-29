@@ -1,4 +1,7 @@
-//! Offline HomeDataBroker configuration. No client construction or scheduling here.
+//! HomeDataBroker domain types and offline configuration.
+
+pub mod measurement;
+
 use hdb_config::{
     Config, Cursor, Diagnostic, Errors, Record,
     yaml::{self, Kind},
