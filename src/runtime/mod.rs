@@ -16,6 +16,29 @@ use crate::routing::Delivery;
 use std::{collections::HashMap, future::Future, io};
 use tokio::{sync::watch, task::JoinSet};
 
+/// Diagnostics must not block the executor if the log collector stops reading.
+/// A saturated reporting channel drops log records, never measurement data.
+pub(crate) fn notice(message: String) {
+    use std::{
+        io::Write,
+        sync::{OnceLock, mpsc},
+        thread,
+    };
+    static LOG: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+    let tx = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(64);
+        let _ = thread::Builder::new()
+            .name("diagnostics".into())
+            .spawn(move || {
+                for line in rx {
+                    let _ = writeln!(io::stderr(), "{line}");
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(message);
+}
+
 /// The synchronous CLI only enters Tokio for commands doing actual work.
 pub fn block_on<T>(work: impl Future<Output = T>) -> io::Result<T> {
     Ok(tokio::runtime::Builder::new_current_thread()

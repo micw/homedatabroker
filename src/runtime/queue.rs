@@ -1,8 +1,10 @@
 //! Per-output FIFO. The budget follows each batch through dequeue and retries.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tokio::sync::{Semaphore, mpsc};
+use tokio::time::Instant;
 
 use crate::measurement::{Measurement, MeasurementBatch};
 
@@ -22,29 +24,69 @@ pub struct Snapshot {
     pub pending_bytes: usize,
     pub dropped_batches: u64,
     pub dropped_samples: u64,
+    pub invalid_samples: u64,
+    /// Valid lines rejected locally because the encoded delivery exceeds the body limit.
+    pub oversize_samples: u64,
+    pub accepted_samples: u64,
+    pub rejected_samples: u64,
+    pub attempts: u64,
+    pub retries: u64,
     pub unsent_samples: u64,
     pub unknown_samples: u64,
 }
 
-impl Snapshot {
-    fn reject(&mut self, samples: usize, reason: Reject) -> Reject {
-        self.dropped_batches = self.dropped_batches.saturating_add(1);
-        self.dropped_samples = self.dropped_samples.saturating_add(samples as u64);
-        reason
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Default)]
+struct Losses {
+    last_report: Option<Instant>,
+    batches: u64,
+    samples: u64,
+    oversize: u64,
+}
+
+#[derive(Default)]
+struct State {
+    counts: Snapshot,
+    losses: Losses,
+}
+
+impl State {
+    fn dropped(&mut self, now: Instant, samples: usize, reason: Reject) -> Option<Losses> {
+        self.counts.dropped_batches = self.counts.dropped_batches.saturating_add(1);
+        self.counts.dropped_samples = self.counts.dropped_samples.saturating_add(samples as u64);
+        let losses = &mut self.losses;
+        losses.batches = losses.batches.saturating_add(1);
+        losses.samples = losses.samples.saturating_add(samples as u64);
+        if reason == Reject::Oversize {
+            losses.oversize = losses.oversize.saturating_add(1);
+        }
+        if losses
+            .last_report
+            .is_some_and(|last| now.duration_since(last) < SUMMARY_INTERVAL)
+        {
+            return None;
+        }
+        losses.last_report = Some(now);
+        Some(*losses)
+    }
+
+    fn recovered(&mut self) -> Option<Losses> {
+        (self.losses.batches != 0).then(|| std::mem::take(&mut self.losses))
     }
 }
 
 #[derive(Clone)]
-pub struct Stats(Arc<Mutex<Snapshot>>);
+pub struct Stats(Arc<Mutex<State>>);
 
 impl Stats {
     // Only counter updates under this lock, never channel operations or awaits.
-    fn lock(&self) -> MutexGuard<'_, Snapshot> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        *self.lock()
+        self.lock().counts
     }
 }
 
@@ -53,9 +95,14 @@ pub struct Sender {
     tx: mpsc::Sender<Pending>,
     stats: Stats,
     max_bytes: usize,
+    id: Option<Arc<str>>,
 }
 
-pub struct Receiver(mpsc::Receiver<Pending>);
+pub struct Receiver {
+    rx: mpsc::Receiver<Pending>,
+    stats: Stats,
+    max_bytes: usize,
+}
 
 pub fn channel(
     max_batches: usize,
@@ -71,10 +118,16 @@ pub fn channel(
     let stats = Stats(Arc::default());
     let sender = Sender {
         tx,
+        id: None,
         stats: stats.clone(),
         max_bytes,
     };
-    Ok((sender, Receiver(rx), stats))
+    let receiver = Receiver {
+        rx,
+        stats: stats.clone(),
+        max_bytes,
+    };
+    Ok((sender, receiver, stats))
 }
 
 // Payload budget, not RSS: count owned capacities and label pairs, excluding
@@ -102,25 +155,61 @@ fn charge(batch: &MeasurementBatch) -> Option<usize> {
 }
 
 impl Sender {
+    pub fn with_id(mut self, id: &str) -> Self {
+        self.id = Some(id.chars().take(128).collect::<String>().into());
+        self
+    }
+
+    fn report(&self, event: &str, losses: Losses) {
+        if let Some(id) = &self.id {
+            crate::runtime::notice(format!(
+                "output {}: {event} dropped_batches={} dropped_samples={} full={} oversize={}",
+                id.escape_debug(),
+                losses.batches,
+                losses.samples,
+                losses.batches - losses.oversize,
+                losses.oversize
+            ));
+        }
+    }
+
     pub fn try_send(&self, batch: MeasurementBatch) -> Result<(), Reject> {
-        if self.tx.is_closed() {
+        let samples = batch.measurements.len();
+        let bytes = charge(&batch).filter(|&n| n <= self.max_bytes);
+        // Reserve first so the final send is infallible. Even with a free
+        // channel slot, dequeued work may still occupy the delivery budget.
+        let slot = self.tx.try_reserve();
+        if matches!(slot, Err(mpsc::error::TrySendError::Closed(_))) {
             return Err(Reject::Closed);
         }
-        let samples = batch.measurements.len();
-        let bytes = charge(&batch);
+        let max_batches = self.tx.max_capacity();
+        let enqueued_at = Instant::now();
         let mut state = self.stats.lock();
-        let Some(bytes) = bytes.filter(|&n| n <= self.max_bytes) else {
-            return Err(state.reject(samples, Reject::Oversize));
+        let counts = &mut state.counts;
+        let fits = counts.queued_batches + counts.in_flight_batches < max_batches
+            && bytes.is_some_and(|n| n <= self.max_bytes - counts.pending_bytes);
+        let (slot, bytes) = match (slot, bytes, fits) {
+            (Ok(slot), Some(bytes), true) => (slot, bytes),
+            (slot, bytes, _) => {
+                let reason = if bytes.is_some() {
+                    Reject::Full
+                } else {
+                    Reject::Oversize
+                };
+                let report = state.dropped(enqueued_at, samples, reason);
+                drop(state);
+                drop(slot);
+                if let Some(losses) = report {
+                    self.report("ERROR queue drop", losses);
+                }
+                return Err(reason);
+            }
         };
-        if state.queued_batches + state.in_flight_batches >= self.tx.max_capacity()
-            || bytes > self.max_bytes - state.pending_bytes
-        {
-            return Err(state.reject(samples, Reject::Full));
-        }
         // Both gauge sums are bounded by charged bytes (even empty batches cost space).
-        state.queued_batches += 1;
-        state.queued_samples += samples;
-        state.pending_bytes += bytes;
+        counts.queued_batches += 1;
+        counts.queued_samples += samples;
+        counts.pending_bytes += bytes;
+        let recovery = state.recovered();
         drop(state);
 
         let permit = Permit {
@@ -128,52 +217,120 @@ impl Sender {
             samples,
             bytes,
             in_flight: false,
-            settled: false,
+            outcome: Outcome::Unsent,
         };
-        // A failed send was never accepted; release it before locking again.
-        match self.tx.try_send(Pending { batch, permit }) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(item)) => {
-                item.complete();
-                Err(Reject::Closed)
-            }
-            Err(mpsc::error::TrySendError::Full(item)) => {
-                item.complete();
-                Err(self.stats.lock().reject(samples, Reject::Full))
-            }
+        slot.send(Pending {
+            batch,
+            enqueued_at,
+            permit,
+        });
+        if let Some(losses) = recovery {
+            self.report("queue recovered", losses);
         }
+        Ok(())
     }
 }
 
 impl Receiver {
     pub async fn recv(&mut self) -> Option<Pending> {
-        let mut pending = self.0.recv().await?;
-        let permit = &mut pending.permit;
-        let mut state = permit.stats.lock();
-        state.queued_batches -= 1;
-        state.queued_samples -= permit.samples;
-        state.in_flight_batches += 1;
-        state.in_flight_samples += permit.samples;
-        permit.in_flight = true;
-        drop(state);
-        Some(pending)
+        self.rx.recv().await.map(Pending::dequeued)
+    }
+
+    pub fn try_recv(&mut self) -> Result<Pending, mpsc::error::TryRecvError> {
+        self.rx.try_recv().map(Pending::dequeued)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.stats.snapshot()
+    }
+
+    pub fn is_full(&self) -> bool {
+        let counts = self.snapshot();
+        counts.queued_batches + counts.in_flight_batches >= self.rx.max_capacity()
+            || self.max_bytes - counts.pending_bytes < size_of::<MeasurementBatch>()
+    }
+
+    /// One attempt per request, independent of how many deliveries it includes.
+    pub fn record_attempt(&self, retry: bool) {
+        let counts = &mut self.stats.lock().counts;
+        counts.attempts = counts.attempts.saturating_add(1);
+        if retry {
+            counts.retries = counts.retries.saturating_add(1);
+        }
     }
 }
 
 pub struct Pending {
     batch: MeasurementBatch,
+    enqueued_at: Instant,
     // Declared last to release capacity only after the payload is dropped.
     permit: Permit,
 }
 
 impl Pending {
+    fn dequeued(mut self) -> Self {
+        let permit = &mut self.permit;
+        {
+            let counts = &mut permit.stats.lock().counts;
+            counts.queued_batches -= 1;
+            counts.queued_samples -= permit.samples;
+            counts.in_flight_batches += 1;
+            counts.in_flight_samples += permit.samples;
+        }
+        permit.in_flight = true;
+        self
+    }
+
     pub fn batch(&self) -> &MeasurementBatch {
         &self.batch
     }
 
-    pub fn complete(mut self) {
-        self.permit.settled = true;
+    pub fn enqueued_at(&self) -> Instant {
+        self.enqueued_at
     }
+
+    /// Settle invalid siblings without releasing storage still owned by the batch.
+    pub fn discard_invalid(&mut self, count: usize) {
+        let permit = &mut self.permit;
+        let count = count.min(permit.samples);
+        let counts = &mut permit.stats.lock().counts;
+        permit.samples -= count;
+        counts.in_flight_samples -= count;
+        counts.invalid_samples = counts.invalid_samples.saturating_add(count as u64);
+    }
+
+    pub fn mark_attempted(&mut self) {
+        self.permit.outcome = Outcome::Unknown;
+    }
+
+    /// Only when no attempt, including any earlier retry, could have transmitted.
+    pub fn mark_unsent(&mut self) {
+        self.permit.outcome = Outcome::Unsent;
+    }
+
+    pub fn mark_rejected(&mut self) {
+        self.permit.outcome = Outcome::Rejected;
+    }
+
+    pub fn reject(mut self) {
+        self.mark_rejected();
+    }
+
+    pub fn reject_oversize(mut self) {
+        self.permit.outcome = Outcome::Oversize;
+    }
+
+    pub fn complete(mut self) {
+        self.permit.outcome = Outcome::Accepted;
+    }
+}
+
+enum Outcome {
+    Oversize,
+    Unsent,
+    Unknown,
+    Accepted,
+    Rejected,
 }
 
 struct Permit {
@@ -181,26 +338,28 @@ struct Permit {
     samples: usize,
     bytes: usize,
     in_flight: bool,
-    settled: bool,
+    outcome: Outcome,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut state = self.stats.lock();
-        state.pending_bytes -= self.bytes;
+        let counts = &mut self.stats.lock().counts;
+        counts.pending_bytes -= self.bytes;
         if self.in_flight {
-            state.in_flight_batches -= 1;
-            state.in_flight_samples -= self.samples;
-            if !self.settled {
-                state.unknown_samples = state.unknown_samples.saturating_add(self.samples as u64);
-            }
+            counts.in_flight_batches -= 1;
+            counts.in_flight_samples -= self.samples;
         } else {
-            state.queued_batches -= 1;
-            state.queued_samples -= self.samples;
-            if !self.settled {
-                state.unsent_samples = state.unsent_samples.saturating_add(self.samples as u64);
-            }
+            counts.queued_batches -= 1;
+            counts.queued_samples -= self.samples;
         }
+        let counter = match self.outcome {
+            Outcome::Oversize => &mut counts.oversize_samples,
+            Outcome::Unsent => &mut counts.unsent_samples,
+            Outcome::Unknown => &mut counts.unknown_samples,
+            Outcome::Accepted => &mut counts.accepted_samples,
+            Outcome::Rejected => &mut counts.rejected_samples,
+        };
+        *counter = counter.saturating_add(self.samples as u64);
     }
 }
 
@@ -227,6 +386,137 @@ mod tests {
                 samples
             ],
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn residence_and_pressure_follow_work_through_dequeue() {
+        let first = batch(2);
+        let bytes = charge(&first).unwrap();
+        let (tx, mut rx, stats) = channel(2, bytes).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let admitted = tokio::time::Instant::now();
+        tx.try_send(first).unwrap();
+        assert!(rx.is_full());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut pending = rx.try_recv().unwrap();
+        assert_eq!(pending.enqueued_at(), admitted);
+        pending.discard_invalid(1);
+        assert_eq!(rx.snapshot().pending_bytes, bytes);
+        assert_eq!(rx.snapshot().in_flight_samples, 1);
+        assert!(rx.is_full());
+        drop(pending);
+        assert!(!rx.is_full());
+        drop(tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(
+            stats.snapshot(),
+            Snapshot {
+                invalid_samples: 1,
+                unsent_samples: 1,
+                ..Snapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn counts_attempts_per_request_and_settles_valid_samples_once() {
+        let (tx, mut rx, stats) = channel(2, usize::MAX).unwrap();
+        tx.try_send(batch(3)).unwrap();
+        tx.try_send(batch(1)).unwrap();
+        let mut first = rx.try_recv().unwrap();
+        let mut second = rx.try_recv().unwrap();
+        assert!(rx.is_full());
+        first.discard_invalid(1);
+        for retry in [false, true] {
+            rx.record_attempt(retry);
+            first.mark_attempted();
+            second.mark_attempted();
+        }
+        first.complete();
+        second.complete();
+        assert!(!rx.is_full());
+        tx.try_send(batch(4)).unwrap();
+        let mut large = rx.try_recv().unwrap();
+        large.discard_invalid(1);
+        large.reject_oversize();
+        assert_eq!(
+            stats.snapshot(),
+            Snapshot {
+                invalid_samples: 2,
+                oversize_samples: 3,
+                accepted_samples: 3,
+                attempts: 2,
+                retries: 1,
+                ..Snapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn cancellation_distinguishes_collection_connect_send_and_rejected_backoff() {
+        let (tx, mut rx, stats) = channel(1, usize::MAX).unwrap();
+        let mut next = |samples| {
+            tx.try_send(batch(samples)).unwrap();
+            rx.try_recv().unwrap()
+        };
+        drop(next(1));
+        let mut connect = next(2);
+        connect.mark_attempted();
+        connect.mark_unsent();
+        drop(connect);
+        let mut sending = next(3);
+        sending.mark_attempted();
+        drop(sending);
+        let mut backoff = next(4);
+        backoff.mark_attempted();
+        backoff.mark_rejected();
+        drop(backoff);
+        let mut terminal = next(5);
+        terminal.mark_attempted();
+        terminal.reject();
+        assert_eq!(
+            stats.snapshot(),
+            Snapshot {
+                unsent_samples: 3,
+                unknown_samples: 3,
+                rejected_samples: 9,
+                ..Snapshot::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_first_drop_periodic_totals_and_one_recovery_per_episode() {
+        let mut state = State::default();
+        let now = tokio::time::Instant::now();
+        let first = state.dropped(now, 2, Reject::Full).unwrap();
+        assert_eq!((first.batches, first.samples, first.oversize), (1, 2, 0));
+        for _ in 0..100 {
+            assert!(state.dropped(now, 3, Reject::Oversize).is_none());
+        }
+        tokio::time::advance(SUMMARY_INTERVAL).await;
+        let now = tokio::time::Instant::now();
+        let summary = state.dropped(now, 1, Reject::Full).unwrap();
+        assert_eq!(
+            (summary.batches, summary.samples, summary.oversize),
+            (102, 303, 100)
+        );
+        assert!(state.dropped(now, 1, Reject::Full).is_none());
+        let recovered = state.recovered().unwrap();
+        assert_eq!(
+            (recovered.batches, recovered.samples, recovered.oversize),
+            (103, 304, 100)
+        );
+        assert!(state.recovered().is_none());
+        assert_eq!(state.dropped(now, 1, Reject::Oversize).unwrap().batches, 1);
+        assert_eq!(state.counts.dropped_batches, 104);
     }
 
     #[tokio::test]
@@ -262,8 +552,8 @@ mod tests {
         assert!(channel(1, 0).is_err());
         assert!(channel(usize::MAX, 1).is_err());
         let (tx, _rx, stats) = channel(1, 1).unwrap();
-        stats.lock().dropped_batches = u64::MAX;
-        stats.lock().dropped_samples = u64::MAX - 1;
+        stats.lock().counts.dropped_batches = u64::MAX;
+        stats.lock().counts.dropped_samples = u64::MAX - 1;
         assert_eq!(tx.try_send(batch(2)), Err(Reject::Oversize));
         assert_eq!(stats.snapshot().dropped_batches, u64::MAX);
         assert_eq!(stats.snapshot().dropped_samples, u64::MAX);
@@ -297,6 +587,7 @@ mod tests {
         assert_eq!(
             stats.snapshot(),
             Snapshot {
+                accepted_samples: 7,
                 dropped_batches: 1,
                 dropped_samples: 3,
                 ..Snapshot::default()
@@ -310,7 +601,8 @@ mod tests {
         let bytes = charge(&first).unwrap();
         let (tx, mut rx, stats) = channel(3, bytes).unwrap();
         tx.try_send(first).unwrap();
-        let pending = rx.recv().await.unwrap();
+        let mut pending = rx.recv().await.unwrap();
+        pending.mark_attempted();
         assert_eq!(stats.snapshot().pending_bytes, bytes);
         assert_eq!(tx.try_send(batch(1)), Err(Reject::Full));
         drop(pending);

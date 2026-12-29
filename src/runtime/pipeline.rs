@@ -75,7 +75,7 @@ pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<Strin
         let (sender, receiver, counters) = queue::channel(64, 1024 * 1024)?;
         let writer = console_thread()?;
         stats.push((output.id.clone(), counters));
-        outputs.insert(output.id, sender);
+        outputs.insert(output.id.clone(), sender.with_id(&output.id));
         tasks.output(|worker| console(worker, receiver, writer));
     }
     let outputs = Arc::new(outputs);
@@ -87,10 +87,16 @@ pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<Strin
     let mut report = String::new();
     for (id, counters) in stats {
         let s = counters.snapshot();
-        if s.dropped_batches != 0 || s.unsent_samples != 0 || s.unknown_samples != 0 {
+        if s.dropped_batches != 0
+            || s.unsent_samples != 0
+            || s.unknown_samples != 0
+            || s.invalid_samples != 0
+            || s.rejected_samples != 0
+            || s.oversize_samples != 0
+        {
             report.push_str(&format!(
-                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={}\n",
-                id.escape_debug(), s.dropped_batches, s.dropped_samples, s.unsent_samples, s.unknown_samples
+                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={} rejected_samples={} invalid_samples={} oversize_samples={}\n",
+                id.escape_debug(), s.dropped_batches, s.dropped_samples, s.unsent_samples, s.unknown_samples, s.rejected_samples, s.invalid_samples, s.oversize_samples
             ));
         }
     }
@@ -172,7 +178,7 @@ async fn console(
 ) -> WorkerResult {
     loop {
         worker.checkpoint();
-        let item = match time::timeout(IDLE_CHECK, rx.recv()).await {
+        let mut item = match time::timeout(IDLE_CHECK, rx.recv()).await {
             Err(_) => continue,
             Ok(None) => return Ok(()),
             Ok(Some(item)) => item,
@@ -181,6 +187,7 @@ async fn console(
         writer
             .try_send((format_batch(item.batch())?, ack))
             .map_err(|_| "console writer unavailable")?;
+        item.mark_attempted();
         done.await
             .map_err(|_| "console writer stopped")?
             .map_err(|_| "console write failed")?;
