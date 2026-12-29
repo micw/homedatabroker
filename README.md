@@ -2,6 +2,32 @@
 
 This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
 
+## Solar bridge: MQTT → VictoriaMetrics
+
+The [five-route solar example](helm/homedatabroker-shadow/files/solar.yaml) uses reserved `.invalid` hosts. Validate it offline, then prepare a private copy with a test MQTT broker and an isolated import destination. Do not send shadow samples into the production series. See [parallel operation and rollback](docs/development/shadow.md).
+
+```sh
+cargo run --locked -- validate --config helm/homedatabroker-shadow/files/solar.yaml
+# Only after preparing a local test configuration:
+cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1:8080
+```
+
+- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. No JSON, SML or MQTT publishing yet.
+- [HTTP push](docs/adr/0007-http-output.md): `type: openmetrics`, Prometheus text import, Unix seconds. Basic auth when both credentials are nonblank. Plain HTTP exposes credentials; prefer HTTPS. Rustls checks system roots. No redirects. Enter an absolute URL with an already encoded path/query and no userinfo, fragment or dot segments.
+- Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
+- No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
+
+### Local acceptance tests
+
+Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, paho-mqtt 1.6, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
+
+```sh
+python3 tests/solar.py
+python3 tests/tls.py --mqtt
+python3 tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
+cargo test --locked --test run -- --ignored
+```
+
 ## Run the local test pipeline
 
 ```sh
@@ -10,9 +36,9 @@ cargo run --locked -- run --config tests/fixtures/dummy-console.yaml
 
 This produces `dummy.dummy1` and `dummy.dummy3` every two seconds, not the unmapped `dummy.dummy2`. Lines contain local ISO 8601 time with milliseconds and an explicit offset (e.g. `2026-12-29T18:32:00.001+01:00`), the exact reference, a synthetic number and the optional unit. Jiff uses the system time zone; install zoneinfo and set `TZ` as appropriate. Ctrl-C or SIGTERM on Unix stops input and gives all outputs a **shared** 20 seconds to finish. Local failure or incomplete drain exits nonzero. On exit, losses are reported as dropped, queued but unsent, or in flight with unknown outcome. Final stderr reporting is best effort (100 ms limit so a blocked log pipe cannot hang shutdown). There is no durable storage.
 
-`run` currently supports only the test pipeline, **not** a general Spring cron scheduler. Use `*`, `*/N` (1–60) or a fixed second (0–59), then five `*` fields. Steps restart at minute boundaries. Unsupported expressions and nonpositive or nonfinite range widths fail before workers start. Values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
+The dummy test source does **not** implement a general Spring cron scheduler. Use `*`, `*/N` (1–60) or a fixed second (0–59), then five `*` fields. Steps restart at minute boundaries. Unsupported expressions and nonpositive or nonfinite range widths fail before workers start. Values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
 
-The current-thread Tokio runtime (MIT) provides async workers, timers, bounded channels and signal handling without a multithread executor. Each console output has a bounded FIFO (64 batches and 1 MiB estimated payload including in-flight data, not an RSS cap) and one blocking writer thread. Full queues reject newest deliveries independently. [ADR 0005](docs/adr/0005-runtime.md) describes the internal probes: local workers check in during healthy idle periods, but a stalled worker fails after 30 seconds. Remote state does not gate readiness. HTTP probes, MQTT and HTTPS are **not implemented yet**.
+The current-thread Tokio runtime (MIT) provides async workers, timers, bounded channels and signal handling without a multithread executor. Each console output has a bounded FIFO (64 batches and 1 MiB estimated payload including in-flight data, not an RSS cap) and one blocking writer thread. Full queues reject newest deliveries independently. [ADR 0005](docs/adr/0005-runtime.md) describes the internal probes: local workers check in during healthy idle periods, but a stalled worker fails after 30 seconds. Remote connectivity and queue saturation belong in operational monitoring rather than liveness or readiness.
 
 ## Offline configuration check
 
@@ -20,7 +46,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Only `dummy` inputs and `console` outputs are currently supported. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy` and `mqtt` (RAW) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 
@@ -28,7 +54,7 @@ Use a trusted local configuration: relative includes are read at their declarati
 
 Source IDs cannot contain dots. `mqtt.wetter.temp` selects metric `wetter.temp` of source `mqtt`. `Plan::router()` compiles console references separately from `validate`; it checks the shape of the reference, not whether the source is active. `Router::route` takes one acquisition and returns a batch per matched output without doing I/O.
 
-[Routing rules](docs/adr/0004-routing.md) for future OpenMetrics mappings support an optional `name`, `inheritLabels` (default true), and explicit `labels` that take precedence. These rules can be decoded independently; the CLI does not yet load MQTT or OpenMetrics components.
+[Routing rules](docs/adr/0004-routing.md) for OpenMetrics mappings support an optional `name`, `inheritLabels` (default true), and explicit `labels` that take precedence.
 
 ## Java reference (not Rust feature claims)
 

@@ -28,6 +28,8 @@ The [Dockerfile](../../Dockerfile) builds the locked root binary with the Rust t
 
 ```sh
 docker build -t homedatabroker-rust:shadow-local .
+# Only this public, credential-free example: allow container UID 10001 to read it.
+chmod 0644 helm/homedatabroker-shadow/files/solar.yaml
 docker run --rm --network none --read-only \
   --mount "type=bind,src=$PWD/helm/homedatabroker-shadow/files/solar.yaml,dst=/app/config.yaml,readonly" \
   homedatabroker-rust:shadow-local validate --config /app/config.yaml

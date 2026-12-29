@@ -180,6 +180,45 @@ class Solar(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_backpressure_and_recovery(self):
+        # An absent broker at startup and a stalled collector must not gate probes.
+        self.yaml.write_text(config(self.port, self.server.server_port).replace(
+            '    batch: {flushInterval: 5s, maxSamples: 2}',
+            '    batch: {maxSamples: 1}\n    queue: {maxBatches: 2}'))
+        self.app_log = self.root / 'app.log'
+        self.app = self.launch([
+            str(Path(self.binary).resolve()), 'run', '--config', self.yaml,
+            '--health-listen', f'{HOST}:{self.health}',
+        ], self.app_log)
+
+        def ready():
+            try:
+                self.healthy()
+                return True
+            except (ConnectionRefusedError, AssertionError):
+                return False
+
+        self.until(ready, 'local readiness before MQTT startup')
+        self.mosquitto()
+        self.subscribed()
+        for value in range(1, 6):
+            self.publish('WR17/01/power', str(value))
+        self.until(lambda: self.counts()[MIRROR] == 5, 'unaffected output')
+        self.until(lambda: 'ERROR queue drop' in self.app_log.read_text(), 'overflow report')
+        self.healthy()
+        self.until(lambda: self.counts()[PRIMARY] == 3, 'successful retry and buffered delivery')
+        self.publish('WR17/01/power', '6')
+        self.until(lambda: self.counts()[PRIMARY] == 4, 'recovered destination')
+        self.until(lambda: 'queue recovered' in self.app_log.read_text(), 'recovery report')
+        self.app.terminate()
+        self.assertEqual(self.app.wait(timeout=4), 0)
+        for path, expected in [(PRIMARY, [1, 1, 2, 6]), (MIRROR, list(range(1, 7)))]:
+            actual = [int(body.split()[1]) for _, _, body in self.server.posts[path]]
+            self.assertEqual(actual, expected)
+        log = self.app_log.read_text()
+        self.assertIn('dropped_batches=3 dropped_samples=3', log)
+        self.assertEqual(log.count('ERROR queue drop'), 1)
+
     def test_solar(self):
         broker = self.mosquitto()
         self.publish("OLD/01/power", "999", retain=True)

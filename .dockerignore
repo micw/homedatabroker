@@ -2,7 +2,10 @@
 **
 !Cargo.toml
 !Cargo.lock
-!src/**/*.rs
+!src/*.rs
+!src/http/*.rs
+!src/mqtt/*.rs
+!src/runtime/*.rs
 !crates/config/Cargo.toml
 !crates/config/src/**/*.rs
 !crates/config-derive/Cargo.toml

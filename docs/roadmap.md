@@ -4,7 +4,7 @@
 2. [Declarative configuration design and acceptance criteria](adr/0002-config.md).
 3. Offline validation of a small real subset: dummy source and console output, with diagnostic and compatibility tests.
 4. [Measurement model](adr/0003-measurement-model.md) and [deterministic routing](adr/0004-routing.md).
-5. MQTT solar input → labeled measurements → OpenMetrics over HTTPS. Review readiness, reconnects, bounded queues and transport batching before shadow operation.
+5. [Runtime](adr/0005-runtime.md), [MQTT RAW](adr/0006-mqtt.md) → labeled solar measurements → [HTTP(S) import](adr/0007-http-output.md). Complete the [isolated daylight comparison](development/shadow.md) before owner-approved cutover.
 6. Add socket-meter JSON and device time, then heating mappings. Compare output series before retiring mqtt2openmetrics; migrate its configuration once, not its syntax. Gas meter excluded from this target.
 
 No release or deployment is implied by these milestones. Protocol selection, scheduling, persistence and delivery guarantees are future decisions.
