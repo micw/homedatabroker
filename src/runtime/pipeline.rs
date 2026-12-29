@@ -1,0 +1,189 @@
+//! First runnable slice: scheduled test measurements to serial console workers.
+use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, queue};
+use crate::{
+    Plan,
+    measurement::{MeasurementBatch, Value},
+    routing::Router,
+};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io::{self, Write},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::oneshot,
+    time::{self, Instant},
+};
+
+const IDLE_CHECK: Duration = Duration::from_secs(5);
+const MAX_FIELD: usize = 256;
+
+// Bound work before the synchronous router materializes its complete fan-out.
+// This ceiling is for the synthetic source only, not a general ingress policy.
+fn preflight(plan: &Plan) -> WorkerResult {
+    if plan.sources.is_empty() || plan.outputs.is_empty() {
+        return Err("run requires at least one source and one output");
+    }
+    if plan.sources.len() > 32 || plan.outputs.len() > 8 {
+        return Err("test pipeline supports at most 32 sources and 8 outputs");
+    }
+    let mut routes = HashMap::new();
+    for metric in plan.outputs.iter().flat_map(|out| &out.config.metrics) {
+        *routes.entry(metric.source.as_str()).or_insert(0usize) += 1;
+    }
+    if routes.values().sum::<usize>() > 512 {
+        return Err("test pipeline supports at most 512 output rules");
+    }
+    for source in &plan.sources {
+        if source.id.len() > MAX_FIELD || source.config.metrics.len() > 256 {
+            return Err("dummy source exceeds id or metric limit");
+        }
+        let mut projected = 0;
+        for metric in &source.config.metrics {
+            if metric.id.len() > MAX_FIELD
+                || metric.unit.as_ref().is_some_and(|s| s.len() > MAX_FIELD)
+            {
+                return Err("dummy id or unit exceeds field limit");
+            }
+            let key = format!("{}.{}", source.id, metric.id);
+            projected += routes.get(key.as_str()).copied().unwrap_or(0);
+            if projected > 512 {
+                return Err("too many projections per dummy acquisition");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Start only after the entire local plan and all generator parameters check out.
+pub async fn run(plan: Plan, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+    preflight(&plan)?;
+    let router = Arc::new(plan.router()?);
+    let generators = plan
+        .sources
+        .into_iter()
+        .map(Generator::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut tasks = Supervisor::default();
+    let mut outputs = HashMap::new();
+    let mut stats = Vec::new();
+    for output in plan.outputs {
+        let (sender, receiver, counters) = queue::channel(64, 1024 * 1024)?;
+        let writer = console_thread()?;
+        stats.push((output.id.clone(), counters));
+        outputs.insert(output.id, sender);
+        tasks.output(|worker| console(worker, receiver, writer));
+    }
+    let outputs = Arc::new(outputs);
+    for generator in generators {
+        tasks.source(|worker| produce(worker, generator, router.clone(), outputs.clone()));
+    }
+    drop(outputs); // Only sources may keep the queues open during shutdown.
+    let result = tasks.run(shutdown).await;
+    for (id, counters) in stats {
+        let s = counters.snapshot();
+        if s.dropped_batches != 0 || s.unsent_samples != 0 || s.unknown_samples != 0 {
+            eprintln!(
+                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={}",
+                id.escape_debug(),
+                s.dropped_batches,
+                s.dropped_samples,
+                s.unsent_samples,
+                s.unknown_samples
+            );
+        }
+    }
+    result.map_err(String::from)
+}
+
+async fn produce(
+    worker: Worker,
+    mut source: Generator,
+    router: Arc<Router>,
+    outputs: Arc<HashMap<String, queue::Sender>>,
+) -> WorkerResult {
+    loop {
+        let tick = Instant::now() + source.delay(SystemTime::now());
+        loop {
+            worker.checkpoint();
+            time::sleep_until(tick.min(Instant::now() + IDLE_CHECK)).await;
+            if Instant::now() >= tick {
+                break;
+            }
+        }
+        let batch = source.sample(SystemTime::now(), std::time::Instant::now());
+        dispatch(&outputs, router.route(&batch))?;
+    }
+}
+
+type WriteRequest = (Vec<u8>, oneshot::Sender<io::Result<()>>);
+
+// A pipe reader can disappear or stop consuming. A blocked stdout write must
+// neither stall Tokio nor keep its blocking pool alive past the drain deadline.
+fn console_thread() -> Result<mpsc::SyncSender<WriteRequest>, &'static str> {
+    let (tx, rx) = mpsc::sync_channel::<WriteRequest>(1);
+    thread::Builder::new()
+        .name("console".into())
+        .spawn(move || {
+            while let Ok((text, ack)) = rx.recv() {
+                let result = {
+                    let mut out = io::stdout().lock();
+                    out.write_all(&text).and_then(|_| out.flush())
+                };
+                let _ = ack.send(result);
+            }
+        })
+        .map_err(|_| "cannot start console writer")?;
+    Ok(tx)
+}
+
+fn format_batch(batch: &MeasurementBatch) -> Result<Vec<u8>, &'static str> {
+    let mut text = Vec::new();
+    for m in &batch.measurements {
+        let millis = m
+            .timestamp
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "invalid dummy timestamp")?
+            .as_millis();
+        let value = match m.value {
+            Value::Float(x) => x.to_string(),
+            Value::Integer(x) => x.to_string(),
+            Value::Unsigned(x) => x.to_string(),
+        };
+        writeln!(
+            text,
+            "{millis} {}.{} = {value} {}",
+            m.key.source.0.escape_debug(),
+            m.key.name.0.escape_debug(),
+            m.unit.as_deref().unwrap_or_default().escape_debug()
+        )
+        .map_err(|_| "cannot format console output")?;
+    }
+    Ok(text)
+}
+
+async fn console(
+    worker: Worker,
+    mut rx: queue::Receiver,
+    writer: mpsc::SyncSender<WriteRequest>,
+) -> WorkerResult {
+    loop {
+        worker.checkpoint();
+        let item = match time::timeout(IDLE_CHECK, rx.recv()).await {
+            Err(_) => continue,
+            Ok(None) => return Ok(()),
+            Ok(Some(item)) => item,
+        };
+        let (ack, done) = oneshot::channel();
+        writer
+            .try_send((format_batch(item.batch())?, ack))
+            .map_err(|_| "console writer unavailable")?;
+        done.await
+            .map_err(|_| "console writer stopped")?
+            .map_err(|_| "console write failed")?;
+        item.complete();
+    }
+}

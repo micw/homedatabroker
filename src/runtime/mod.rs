@@ -1,6 +1,10 @@
 //! Local lifecycle for long-lived workers. See ADR 0005.
+mod dummy;
 pub mod health;
+mod pipeline;
 pub mod queue;
+
+pub use pipeline::run;
 
 use health::{Health, Worker};
 use std::time::Duration;

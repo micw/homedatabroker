@@ -2,6 +2,18 @@
 
 This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
 
+## Run the local test pipeline
+
+```sh
+cargo run --locked -- run --config tests/fixtures/dummy-console.yaml
+```
+
+This produces `dummy.dummy1` and `dummy.dummy3` every two seconds, not the unmapped `dummy.dummy2`. Lines contain Unix milliseconds, the exact reference, a synthetic number and the optional unit. Ctrl-C or SIGTERM on Unix stops input and gives all outputs a **shared** 20 seconds to finish. Local failure or incomplete drain exits nonzero. On exit, losses are reported as dropped, queued but unsent, or in flight with unknown outcome. There is no durable storage.
+
+`run` currently supports only the test pipeline, **not** a general Spring cron scheduler. Use `*`, `*/N` (1–60) or a fixed second (0–59), then five `*` fields. Steps restart at minute boundaries. Unsupported expressions and nonpositive or nonfinite range widths fail before workers start. Values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
+
+The current-thread Tokio runtime (MIT) provides async workers, timers, bounded channels and signal handling without a multithread executor. Each console output has a bounded FIFO (64 batches and 1 MiB estimated payload including in-flight data, not an RSS cap) and one blocking writer thread. Full queues reject newest deliveries independently. [ADR 0005](docs/adr/0005-runtime.md) describes the internal probes: local workers check in during healthy idle periods, but a stalled worker fails after 30 seconds. Remote state does not gate readiness. HTTP probes, MQTT and HTTPS are **not implemented yet**.
+
 ## Offline configuration check
 
 ```sh
