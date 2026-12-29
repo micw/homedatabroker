@@ -1,6 +1,7 @@
 //! HomeDataBroker domain types and offline configuration.
 
 pub mod measurement;
+pub mod mqtt;
 pub mod routing;
 pub mod runtime;
 
@@ -17,7 +18,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Plan {
-    pub sources: Vec<Component<Dummy>>,
+    pub sources: Vec<Component<Source>>,
     pub outputs: Vec<Component<Console>>,
 }
 
@@ -35,6 +36,11 @@ impl Plan {
         }
         Ok(router)
     }
+}
+
+pub enum Source {
+    Dummy(Dummy),
+    Mqtt(mqtt::Mqtt),
 }
 
 pub struct Component<T> {
@@ -210,7 +216,21 @@ impl Loader {
         match (section, kind.as_deref()) {
             ("sources", Some("dummy")) => {
                 if let (Some(id), Some(config)) = (id, Dummy::decode_fields(fields, errors)) {
-                    self.plan.sources.push(Component { id, config });
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Dummy(config),
+                    });
+                }
+            }
+            ("sources", Some("mqtt")) => {
+                if let (Some(id), Some(config)) = (id, mqtt::Mqtt::decode_fields(fields, errors)) {
+                    if let Err(why) = config.validate() {
+                        type_at.error(errors, why);
+                    }
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Mqtt(config),
+                    });
                 }
             }
             ("outputs", Some("console")) => {

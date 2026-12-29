@@ -38,11 +38,17 @@ fn preflight(plan: &Plan) -> WorkerResult {
         return Err("test pipeline supports at most 512 output rules");
     }
     for source in &plan.sources {
-        if source.id.len() > MAX_FIELD || source.config.metrics.len() > 256 {
-            return Err("dummy source exceeds id or metric limit");
+        if source.id.len() > MAX_FIELD {
+            return Err("source ID exceeds 256 bytes");
+        }
+        let crate::Source::Dummy(dummy) = &source.config else {
+            continue;
+        };
+        if dummy.metrics.len() > 256 {
+            return Err("dummy source exceeds metric limit");
         }
         let mut projected = 0;
-        for metric in &source.config.metrics {
+        for metric in &dummy.metrics {
             if metric.id.len() > MAX_FIELD
                 || metric.unit.as_ref().is_some_and(|s| s.len() > MAX_FIELD)
             {
@@ -72,11 +78,16 @@ pub async fn run_with_probes(
 ) -> Result<String, String> {
     preflight(&plan)?;
     let router = Arc::new(plan.router()?);
-    let generators = plan
-        .sources
-        .into_iter()
-        .map(Generator::new)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut generators = Vec::new();
+    let mut brokers = Vec::new();
+    for crate::Component { id, config } in plan.sources {
+        match config {
+            crate::Source::Dummy(config) => {
+                generators.push(Generator::new(crate::Component { id, config })?)
+            }
+            crate::Source::Mqtt(config) => brokers.push(crate::Component { id, config }),
+        }
+    }
     let listener = match address {
         Some(addr) => Some(
             tokio::net::TcpListener::bind(addr)
@@ -98,6 +109,19 @@ pub async fn run_with_probes(
     let outputs = Arc::new(outputs);
     for generator in generators {
         tasks.source(|worker| produce(worker, generator, router.clone(), outputs.clone()));
+    }
+    for source in brokers {
+        let outputs = outputs.clone();
+        let router = router.clone();
+        tasks.source(|worker| {
+            crate::mqtt::run(source, worker, move |batch| {
+                if !router.within_limit(&batch, 512) {
+                    super::notice("ERROR MQTT acquisition exceeds projection limit".into());
+                    return Ok(());
+                }
+                dispatch(&outputs, router.route(&batch))
+            })
+        });
     }
     drop(outputs); // Only sources may keep the queues open during shutdown.
     let result = if let Some(listener) = listener {

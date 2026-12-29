@@ -15,6 +15,9 @@ hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
+# ADR 0006: MQTT 3.1.1, Rustls system roots and random client identifiers.
+rumqttc = { package = "rumqttc-v4-next", version = "=0.35.0", default-features = false, features = ["use-rustls-ring"] }
+getrandom = "0.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

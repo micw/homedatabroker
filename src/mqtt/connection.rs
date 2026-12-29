@@ -1,0 +1,139 @@
+use super::{MAX_PACKET, Mqtt};
+use crate::{
+    Component,
+    measurement::MeasurementBatch,
+    runtime::{WorkerResult, health::Worker, notice},
+};
+use rumqttc::{
+    AsyncClient, Event, Incoming, MqttOptions, Outgoing, SubAck, SubscribeFilter,
+    SubscribeReasonCode, Transport,
+};
+use std::time::Duration;
+use tokio::time::{self, Instant};
+
+const HANDSHAKE: Duration = Duration::from_secs(5);
+const INITIAL: Duration = Duration::from_millis(500);
+const CAP: Duration = Duration::from_secs(10);
+
+impl Mqtt {
+    pub(super) async fn options(&self) -> Result<MqttOptions, &'static str> {
+        let nonce = getrandom::u64().map_err(|_| "cannot generate MQTT client id")?;
+        let port = self
+            .mqtt_port
+            .as_ref()
+            .map_or(if self.mqtt_tls { 8883 } else { 1883 }, |p| p.0);
+        let mut options = MqttOptions::new(format!("hdb{nonce:016x}"), (&self.mqtt_host, port));
+        options
+            .set_clean_session(true)
+            .set_keep_alive(10)
+            // Incoming limit applies to Remaining Length; reserve the fixed header.
+            .set_max_packet_size(MAX_PACKET - 5, MAX_PACKET)
+            .set_read_batch_size(1);
+        if self.mqtt_tls {
+            // Reading platform roots can block, and need not repeat on reconnect.
+            let transport = tokio::task::spawn_blocking(Transport::try_tls_with_default_config)
+                .await
+                .map_err(|_| "MQTT TLS setup failed")?
+                .map_err(|_| "cannot load MQTT TLS roots")?;
+            options.set_transport(transport);
+        }
+        if let (Some(user), Some(password)) = (&self.mqtt_username, &self.mqtt_password)
+            && !user.trim().is_empty()
+            && !password.trim().is_empty()
+        {
+            options.set_credentials(user, password.clone());
+        }
+        Ok(options)
+    }
+}
+
+enum Phase {
+    Connecting,
+    Subscribing(Option<u16>),
+    Subscribed,
+}
+
+fn granted(ack: &SubAck, filters: &[SubscribeFilter]) -> bool {
+    ack.return_codes.len() == filters.len() && ack.return_codes.iter().zip(filters)
+        .all(|(code, requested)| matches!(code, SubscribeReasonCode::Success(qos) if *qos <= requested.qos))
+}
+
+/// The session, including packet ids and buffered events, is discarded on any
+/// network failure. A new clean session sends exactly one multi-filter SUBSCRIBE.
+pub async fn run(
+    source: Component<Mqtt>,
+    worker: Worker,
+    mut emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
+) -> WorkerResult {
+    source.config.validate()?;
+    let filters = source.config.filters();
+    let options = source.config.options().await?;
+    let mut backoff = INITIAL;
+    let mut next_notice = Instant::now();
+    loop {
+        worker.checkpoint();
+        let (client, mut connection) = AsyncClient::builder(options.clone())
+            .capacity(1)
+            .try_build()
+            .map_err(|_| "invalid MQTT options")?;
+        let mut phase = Phase::Connecting;
+        let mut deadline = Instant::now() + HANDSHAKE;
+        let reason = loop {
+            // Absolute SUBACK deadline: even a flood of early publishes must
+            // not keep an unacknowledged session alive indefinitely.
+            if Instant::now() >= deadline {
+                break "timeout";
+            }
+            let event = match time::timeout_at(deadline, connection.poll()).await {
+                Ok(Ok(event)) => event,
+                Ok(Err(_)) => break "connection failure",
+                Err(_) => break "timeout",
+            };
+            match event {
+                Event::Incoming(Incoming::ConnAck(_)) if matches!(phase, Phase::Connecting) => {
+                    client
+                        .try_subscribe_many(filters.iter().cloned())
+                        .map_err(|_| "cannot enqueue MQTT subscriptions")?;
+                    phase = Phase::Subscribing(None);
+                    deadline = Instant::now() + HANDSHAKE;
+                }
+                Event::Outgoing(Outgoing::Subscribe(id)) => phase = Phase::Subscribing(Some(id)),
+                Event::Incoming(Incoming::SubAck(ack)) => {
+                    if !matches!(phase, Phase::Subscribing(Some(id)) if id == ack.pkid)
+                        || !granted(&ack, &filters)
+                    {
+                        break "invalid or refused subscription";
+                    }
+                    phase = Phase::Subscribed;
+                    backoff = INITIAL;
+                }
+                Event::Incoming(Incoming::Publish(publish)) => {
+                    if let Some(batch) = source.config.acquisition(&source.id, &publish) {
+                        emit(batch)?;
+                    }
+                }
+                Event::Incoming(Incoming::Disconnect | Incoming::ConnAck(_)) => {
+                    break "disconnected";
+                }
+                _ => {}
+            }
+            // Healthy quiet sessions produce a keepalive event every 10 s.
+            // Bound even a stalled network write below the 30 s watchdog.
+            if matches!(phase, Phase::Subscribed) {
+                deadline = Instant::now() + Duration::from_secs(20);
+            }
+            worker.checkpoint();
+            tokio::task::yield_now().await;
+        };
+        drop(connection);
+        drop(client);
+        worker.checkpoint();
+        if Instant::now() >= next_notice {
+            notice(format!("MQTT {:?}: {reason}; reconnecting", source.id));
+            next_notice = Instant::now() + Duration::from_secs(30);
+        }
+        let jitter = getrandom::u32().map_err(|_| "cannot jitter MQTT reconnect")? % 251;
+        time::sleep(backoff * (750 + jitter) / 1000).await;
+        backoff = (backoff * 2).min(CAP);
+    }
+}

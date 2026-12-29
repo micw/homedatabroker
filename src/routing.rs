@@ -98,6 +98,21 @@ impl Router {
         }
     }
 
+    /// Check the full acquisition before allocating repeated projections.
+    pub(crate) fn within_limit(&self, input: &MeasurementBatch, limit: usize) -> bool {
+        input
+            .measurements
+            .iter()
+            .flat_map(|m| {
+                self.outputs
+                    .iter()
+                    .flat_map(|(_, rules)| rules)
+                    .filter(move |r| m.key.source == r.source.source && m.key.name == r.source.name)
+            })
+            .nth(limit)
+            .is_none()
+    }
+
     pub fn route(&self, input: &MeasurementBatch) -> Vec<Delivery> {
         let mut deliveries = Vec::new();
         for (id, rules) in &self.outputs {

@@ -6,9 +6,12 @@ fn legacy_dummy_and_console_defaults() {
     let plan = homedatabroker::load(Path::new("tests/fixtures/dummy-console.yaml")).unwrap();
     let source = &plan.sources[0];
     assert_eq!(source.id, "dummy");
-    assert_eq!(source.config.cron, "*/2 * * * * *");
-    assert_eq!(source.config.metrics.len(), 3);
-    let metric = &source.config.metrics[2];
+    let homedatabroker::Source::Dummy(dummy) = &source.config else {
+        panic!("expected dummy")
+    };
+    assert_eq!(dummy.cron, "*/2 * * * * *");
+    assert_eq!(dummy.metrics.len(), 3);
+    let metric = &dummy.metrics[2];
     assert_eq!(metric.id, "dummy3");
     assert_eq!(metric.unit, None);
     assert_eq!((metric.min_value, metric.max_value), (0.0, 10000.0));
