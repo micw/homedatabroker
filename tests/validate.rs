@@ -37,7 +37,8 @@ fn validate(root: &str, includes: &[(&str, &str)], expected: i32) -> String {
 
 #[test]
 fn diagnostics_never_expand_aliased_secrets_or_print_malformed_keys() {
-    let preamble = "sources: [{type: other, id: x, enabled: false, password: &pw secret-token}]\n";
+    // A literal identifier would be printable. Only alias provenance suppresses it.
+    let preamble = "sources: [{type: other, id: x, enabled: false, password: &pw SECRET123}]\n";
     for suffix in [
         "*pw : 1",
         "outputs: [{type: console, id: x, metrics: [{source: a, *pw : xyz}]}]",
@@ -45,6 +46,7 @@ fn diagnostics_never_expand_aliased_secrets_or_print_malformed_keys() {
         "\"bad\\nforged\": 1",
     ] {
         let errors = validate(&format!("{preamble}{suffix}"), &[], 1);
+        assert!(!errors.contains("SECRET123"));
         assert_eq!(errors.lines().count(), 1, "{errors}");
     }
 }
