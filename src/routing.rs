@@ -2,7 +2,7 @@
 use crate::measurement::{Labels, Measurement, MeasurementBatch, MetricKey, MetricName, SourceId};
 use hdb_config::{Config, Cursor, Errors};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Selector {
     source: SourceId,
     name: MetricName,
@@ -30,7 +30,7 @@ impl Config for Selector {
 }
 
 /// One output mapping. Labels affect projection only, never selection.
-#[derive(Config, Debug)]
+#[derive(Config, Debug, Clone)]
 pub struct Rule {
     source: Selector,
     pub name: Option<String>,
@@ -41,6 +41,13 @@ pub struct Rule {
 }
 
 impl Rule {
+    pub fn metric_name(&self) -> &str {
+        &self.source.name.0
+    }
+    pub(crate) fn source_id(&self) -> &str {
+        &self.source.source.0
+    }
+
     pub fn new(reference: &str) -> Result<Self, &'static str> {
         Ok(Self {
             source: Selector::parse(reference)?,

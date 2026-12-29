@@ -18,9 +18,13 @@ bytes = "1"
 # ADR 0006: MQTT 3.1.1, Rustls system roots and random client identifiers.
 rumqttc = { package = "rumqttc-v4-next", version = "=0.35.0", default-features = false, features = ["use-rustls-ring"] }
 getrandom = "0.3"
+# ADR 0007: pooled HTTP with system roots; classify TLS failures and Retry-After.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false }
+httpdate = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["test-util", "io-util"] }
 
 [workspace]
 resolver = "3"

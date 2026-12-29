@@ -31,8 +31,33 @@ fn preflight(plan: &Plan) -> WorkerResult {
         return Err("test pipeline supports at most 32 sources and 8 outputs");
     }
     let mut routes = HashMap::new();
-    for metric in plan.outputs.iter().flat_map(|out| &out.config.metrics) {
-        *routes.entry(metric.source.as_str()).or_insert(0usize) += 1;
+    for output in &plan.outputs {
+        if output.id.len() > MAX_FIELD {
+            return Err("output ID exceeds 256 bytes");
+        }
+        match &output.config {
+            crate::Output::Console(config) => {
+                for metric in &config.metrics {
+                    *routes.entry(metric.source.clone()).or_insert(0usize) += 1;
+                }
+            }
+            crate::Output::OpenMetrics(config) => {
+                for rule in &config.metrics {
+                    if rule.labels.len() > 16
+                        || rule
+                            .labels
+                            .iter()
+                            .any(|(k, v)| k.len() > MAX_FIELD || v.len() > MAX_FIELD)
+                        || rule.name.as_ref().is_some_and(|s| s.len() > MAX_FIELD)
+                    {
+                        return Err("OpenMetrics mapping exceeds label or name limits");
+                    }
+                    *routes
+                        .entry(format!("{}.{}", rule.source_id(), rule.metric_name()))
+                        .or_insert(0usize) += 1;
+                }
+            }
+        }
     }
     if routes.values().sum::<usize>() > 512 {
         return Err("test pipeline supports at most 512 output rules");
@@ -99,12 +124,24 @@ pub async fn run_with_probes(
     let mut tasks = Supervisor::default();
     let mut outputs = HashMap::new();
     let mut stats = Vec::new();
-    for output in plan.outputs {
-        let (sender, receiver, counters) = queue::channel(64, 1024 * 1024)?;
-        let writer = console_thread()?;
+    for (index, output) in plan.outputs.into_iter().enumerate() {
+        let (batches, bytes) = match &output.config {
+            crate::Output::Console(_) => (64, 1024 * 1024),
+            crate::Output::OpenMetrics(config) => config.limits(),
+        };
+        let (sender, receiver, counters) = queue::channel(batches, bytes)?;
         stats.push((output.id.clone(), counters));
         outputs.insert(output.id.clone(), sender.with_id(&output.id));
-        tasks.output(|worker| console(worker, receiver, writer));
+        match output.config {
+            crate::Output::Console(_) => {
+                let writer = console_thread()?;
+                tasks.output(|worker| console(worker, receiver, writer));
+            }
+            crate::Output::OpenMetrics(config) => {
+                let sink = config.prepare()?.with_index(index);
+                tasks.output(|worker| sink.run(worker, receiver));
+            }
+        }
     }
     let outputs = Arc::new(outputs);
     for generator in generators {

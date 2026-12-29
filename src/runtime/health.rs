@@ -31,7 +31,7 @@ impl Health {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(super) fn register(&self) -> Worker {
+    pub(crate) fn register(&self) -> Worker {
         let mut state = self.lock();
         let index = state.workers.len();
         state.workers.push(Progress {

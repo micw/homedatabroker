@@ -1,5 +1,6 @@
 //! HomeDataBroker domain types and offline configuration.
 
+pub mod http;
 pub mod measurement;
 pub mod mqtt;
 pub mod routing;
@@ -19,7 +20,7 @@ use std::{
 #[derive(Default)]
 pub struct Plan {
     pub sources: Vec<Component<Source>>,
-    pub outputs: Vec<Component<Console>>,
+    pub outputs: Vec<Component<Output>>,
 }
 
 impl Plan {
@@ -28,14 +29,28 @@ impl Plan {
     pub fn router(&self) -> Result<routing::Router, String> {
         let mut router = routing::Router::default();
         for (i, output) in self.outputs.iter().enumerate() {
-            for (j, metric) in output.config.metrics.iter().enumerate() {
-                let rule = routing::Rule::new(&metric.source)
-                    .map_err(|why| format!("outputs[{i}].metrics[{j}].source: {why}"))?;
-                router.add(&output.id, rule);
+            match &output.config {
+                Output::Console(console) => {
+                    for (j, metric) in console.metrics.iter().enumerate() {
+                        let rule = routing::Rule::new(&metric.source)
+                            .map_err(|why| format!("outputs[{i}].metrics[{j}].source: {why}"))?;
+                        router.add(&output.id, rule);
+                    }
+                }
+                Output::OpenMetrics(http) => {
+                    for rule in &http.metrics {
+                        router.add(&output.id, rule.clone());
+                    }
+                }
             }
         }
         Ok(router)
     }
+}
+
+pub enum Output {
+    Console(Console),
+    OpenMetrics(Box<http::OpenMetrics>),
 }
 
 pub enum Source {
@@ -235,7 +250,20 @@ impl Loader {
             }
             ("outputs", Some("console")) => {
                 if let (Some(id), Some(config)) = (id, Console::decode_fields(fields, errors)) {
-                    self.plan.outputs.push(Component { id, config });
+                    self.plan.outputs.push(Component {
+                        id,
+                        config: Output::Console(config),
+                    });
+                }
+            }
+            ("outputs", Some("openmetrics")) => {
+                if let (Some(id), Some(config)) =
+                    (id, http::OpenMetrics::decode_fields(fields, errors))
+                {
+                    self.plan.outputs.push(Component {
+                        id,
+                        config: Output::OpenMetrics(Box::new(config)),
+                    });
                 }
             }
             (_, Some(_)) => type_at.error(errors, "unsupported component type"),

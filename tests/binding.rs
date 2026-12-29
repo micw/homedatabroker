@@ -15,7 +15,10 @@ fn legacy_dummy_and_console_defaults() {
     assert_eq!(metric.id, "dummy3");
     assert_eq!(metric.unit, None);
     assert_eq!((metric.min_value, metric.max_value), (0.0, 10000.0));
-    assert_eq!(plan.outputs[0].config.metrics[1].source, "dummy.dummy3");
+    let homedatabroker::Output::Console(console) = &plan.outputs[0].config else {
+        panic!("expected console")
+    };
+    assert_eq!(console.metrics[1].source, "dummy.dummy3");
 }
 
 #[derive(Config)]
