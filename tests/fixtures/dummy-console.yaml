@@ -1,0 +1,16 @@
+sources:
+  - id: dummy
+    type: dummy
+    enabled: true
+    cron: '*/2 * * * * *'
+    metrics:
+    - id: dummy1
+    - id: dummy2
+    - id: dummy3
+
+outputs:
+  - id: console
+    type: console
+    metrics:
+      - source: dummy.dummy1
+      - source: dummy.dummy3

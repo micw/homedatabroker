@@ -1,0 +1,172 @@
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, process};
+
+const BROKER: &str = env!("CARGO_BIN_EXE_homedatabroker");
+
+fn validate(root: &str, includes: &[(&str, &str)], expected: i32) -> String {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let index = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = env::temp_dir().join(format!("hdb-validate-{}-{index}", process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("root.yaml"), root).unwrap();
+    for (name, yaml) in includes {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, yaml).unwrap();
+    }
+    let output = Command::new(BROKER)
+        .current_dir(&dir)
+        .args(["validate", "--config", "root.yaml"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(output.status.code(), Some(expected), "{root}\n{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stdout.contains("secret-token") && !stderr.contains("secret-token"));
+    if expected == 0 {
+        assert!(stderr.is_empty(), "{stderr}");
+        stdout.trim_end().to_owned()
+    } else {
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(!stderr.is_empty(), "{root}");
+        stderr
+    }
+}
+
+#[test]
+fn usage_is_not_a_configuration_error() {
+    for args in [
+        vec!["validate"],
+        vec!["validate", "--config"],
+        vec!["validate", "--other", "secret-token"],
+    ] {
+        let output = Command::new(BROKER).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn counts_only_active_components_in_separate_namespaces() {
+    let yaml = "sources:
+  - type: dummy
+    id: shared
+    cron: '0 */5 * * * *'
+    metrics:
+      - {id: first, minValue: -2.5, maxValue: 0, unit: °C}
+      - {id: second}
+sources:
+  - {type: other, id: shared, enabled: false, password: secret-token}
+outputs:
+  - {type: console, id: shared, enabled: true, metrics: [{source: unregistered}]}
+outputs:
+  - {type: console, id: off, enabled: false, metrics: []}
+  - {type: console, id: second, metrics: [{source: another}]}";
+    assert_eq!(
+        validate(yaml, &[], 0),
+        "Valid configuration: 1 sources, 2 outputs"
+    );
+}
+
+#[test]
+fn reports_each_independent_error_once_at_its_external_location() {
+    let errors = validate(
+        "includes: [sub/list.yaml]",
+        &[
+            ("sub/list.yaml", "includes: [bad.yaml]"),
+            (
+                "sub/bad.yaml",
+                "sources:
+  - type: dummy
+    id: a
+    cron: '0 * * * * *'
+    metrics:
+      - {}
+      - id: b
+        minValue: secret-token
+        maxValue: 1e9999
+        extra: secret-token
+outputs:
+  - type: console
+    id: out
+    metrics:
+      - source: ''",
+            ),
+        ],
+        1,
+    );
+    let expected = [
+        "bad.yaml:6:9: sources[0].metrics[0].id:",
+        "bad.yaml:8:19: sources[0].metrics[1].minValue:",
+        "bad.yaml:9:19: sources[0].metrics[1].maxValue:",
+        "bad.yaml:10:9: sources[0].metrics[1].extra:",
+        "bad.yaml:15:17: outputs[0].metrics[0].source:",
+    ];
+    assert_eq!(errors.lines().count(), expected.len(), "{errors}");
+    for location in expected {
+        assert!(errors.contains(location), "missing {location} in {errors}");
+    }
+}
+
+#[test]
+fn includes_are_inserted_in_place_before_duplicate_id_checks() {
+    let output = "outputs: [{type: console, id: x, metrics: [{source: y}]}]";
+    let root = format!("includes: [first.yaml, second.yaml]\n{output}");
+    let errors = validate(&root, &[("first.yaml", output), ("second.yaml", output)], 1);
+    assert_eq!(errors.lines().count(), 2, "{errors}");
+    for file in ["second.yaml:1:", "root.yaml:2:"] {
+        assert!(
+            errors
+                .lines()
+                .any(|line| line.contains(file) && line.contains(".id:")),
+            "{errors}"
+        );
+    }
+}
+
+#[test]
+fn only_active_include_paths_are_cycles() {
+    let root = "includes: [child.yaml, child.yaml]";
+    assert_eq!(
+        validate(root, &[("child.yaml", "{}")], 0),
+        "Valid configuration: 0 sources, 0 outputs"
+    );
+    let errors = validate(
+        "includes: [child.yaml]",
+        &[("child.yaml", "includes: [./root.yaml]")],
+        1,
+    );
+    assert!(errors.contains("child.yaml:1:12:"), "{errors}");
+}
+
+#[test]
+fn disabled_entries_still_need_scalar_headers_and_strict_activation() {
+    for entry in [
+        "{enabled: false, id: a}",
+        "{enabled: false, type: other, id: []}",
+        "{enabled: false, type: {}, id: a}",
+        "{type: console, id: a, enabled: FALSE, metrics: [{source: b}]}",
+        "{type: other, id: a}",
+    ] {
+        validate(&format!("outputs: [{entry}]"), &[], 1);
+    }
+}
+
+#[test]
+fn rejects_invalid_structure_and_present_but_empty_values() {
+    for yaml in [
+        "[]",
+        "{}\n---\n{}",
+        "unknown: secret-token",
+        "sources: [secret-token",
+        "outputs: [{type: console, id: a, id: b, metrics: [{source: c}]}]",
+        "outputs: [{type: console, id: '', metrics: [{source: c}]}]",
+        "outputs: [{type: console, id: a, metrics: []}]",
+        "sources: [{type: dummy, id: a, cron: '', metrics: [{id: b}]}]",
+        "sources: [{type: dummy, id: a, cron: '0 * * * * *', metrics: []}]",
+    ] {
+        validate(yaml, &[], 1);
+    }
+}

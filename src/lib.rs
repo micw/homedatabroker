@@ -1,0 +1,196 @@
+//! Offline HomeDataBroker configuration. No client construction or scheduling here.
+use hdb_config::{
+    Config, Cursor, Diagnostic, Errors, Record,
+    yaml::{self, Kind},
+};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+pub struct Plan {
+    pub sources: Vec<Component<Dummy>>,
+    pub outputs: Vec<Component<Console>>,
+}
+
+pub struct Component<T> {
+    pub id: String,
+    pub config: T,
+}
+
+#[derive(Config)]
+pub struct Dummy {
+    #[config(non_empty)]
+    pub cron: String,
+    #[config(non_empty)]
+    pub metrics: Vec<DummyMetric>,
+}
+
+#[derive(Config)]
+pub struct DummyMetric {
+    #[config(non_empty)]
+    pub id: String,
+    pub unit: Option<String>,
+    #[config(default = 0.0)]
+    pub min_value: f64,
+    #[config(default = 10000.0)]
+    pub max_value: f64,
+}
+
+#[derive(Config)]
+pub struct Console {
+    #[config(non_empty)]
+    pub metrics: Vec<ConsoleMetric>,
+}
+
+#[derive(Config)]
+pub struct ConsoleMetric {
+    #[config(non_empty)]
+    pub source: String,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct Loader {
+    active: Vec<PathBuf>,
+    files: usize,
+    bytes: u64,
+    ids: HashSet<(String, String)>,
+    plan: Plan,
+    errors: Errors,
+}
+
+/// Validates the whole graph before making any component available to a caller.
+pub fn load(file: &Path) -> Result<Plan, Vec<Diagnostic>> {
+    let mut loader = Loader::default();
+    loader.visit(file, None);
+    loader.errors.finish(loader.plan)
+}
+
+impl Loader {
+    fn visit(&mut self, file: &Path, origin: Option<Cursor<'_>>) {
+        let error = |errors: &mut Errors, message| match &origin {
+            Some(site) => site.error(errors, message),
+            None => errors.push(Diagnostic {
+                file: file.into(),
+                line: 1,
+                column: 1,
+                path: "root".into(),
+                message,
+            }),
+        };
+        self.files += 1;
+        if self.files > 64 || self.active.len() >= 16 {
+            return error(&mut self.errors, "include limit exceeded");
+        }
+        let Ok(real) = file.canonicalize() else {
+            return error(&mut self.errors, "cannot resolve file");
+        };
+        if self.active.contains(&real) {
+            return error(&mut self.errors, "include cycle");
+        }
+        if !real.is_file() {
+            return error(&mut self.errors, "expected a regular file");
+        }
+        let mut text = String::new();
+        let Ok(size) = File::open(&real).and_then(|f| f.take(MIB + 1).read_to_string(&mut text))
+        else {
+            return error(&mut self.errors, "cannot read UTF-8 configuration");
+        };
+        self.bytes += size as u64;
+        if size as u64 > MIB || self.bytes > 8 * MIB {
+            return error(&mut self.errors, "configuration size limit exceeded");
+        }
+        let root = match yaml::parse(&text) {
+            Ok(node) => node,
+            Err(e) => {
+                return self.errors.push(Diagnostic {
+                    file: file.into(),
+                    line: e.line,
+                    column: e.column,
+                    path: "root".into(),
+                    message: e.message,
+                });
+            }
+        };
+        self.active.push(real);
+        self.sections(Cursor {
+            file,
+            path: "root".into(),
+            node: &root,
+        });
+        self.active.pop();
+    }
+
+    fn sections(&mut self, root: Cursor<'_>) {
+        let Kind::Mapping(entries) = &root.node.kind else {
+            return root.error(&mut self.errors, "expected a mapping");
+        };
+        // Unlike object fields, top-level keys may repeat. Process each in place.
+        for (k, v) in entries {
+            let Kind::Scalar(section) = &k.kind else {
+                root.child(k, "root".into())
+                    .error(&mut self.errors, "expected a section name");
+                continue;
+            };
+            if !matches!(section.as_str(), "includes" | "sources" | "outputs") {
+                root.child(k, section.clone())
+                    .error(&mut self.errors, "unknown section");
+                continue;
+            }
+            let group = root.child(v, section.clone());
+            let Some(items) = group.items(&mut self.errors) else {
+                continue;
+            };
+            for (i, item) in items.iter().enumerate() {
+                let c = group.child(item, format!("{section}[{i}]"));
+                if section == "includes" {
+                    if let Some(path) = c.scalar(&mut self.errors) {
+                        self.visit(&root.file.with_file_name(path), Some(c));
+                    }
+                } else {
+                    self.component(section, c);
+                }
+            }
+        }
+    }
+
+    fn component(&mut self, section: &str, c: Cursor<'_>) {
+        let errors = &mut self.errors;
+        let Some(mut fields) = c.fields(errors) else {
+            return;
+        };
+        let id_at = fields.location("id");
+        let type_at = fields.location("type");
+        let kind = fields.read::<String>("type", errors);
+        let id = fields.read::<String>("id", errors);
+        if fields.read_or("enabled", errors, || true) != Some(true) {
+            return;
+        }
+        if let Some(id) = &id {
+            if id.is_empty() {
+                id_at.error(errors, "must not be empty");
+            } else if !self.ids.insert((section.into(), id.clone())) {
+                id_at.error(errors, "duplicate component id");
+            }
+        }
+        match (section, kind.as_deref()) {
+            ("sources", Some("dummy")) => {
+                if let (Some(id), Some(config)) = (id, Dummy::decode_fields(fields, errors)) {
+                    self.plan.sources.push(Component { id, config });
+                }
+            }
+            ("outputs", Some("console")) => {
+                if let (Some(id), Some(config)) = (id, Console::decode_fields(fields, errors)) {
+                    self.plan.outputs.push(Component { id, config });
+                }
+            }
+            (_, Some(_)) => type_at.error(errors, "unsupported component type"),
+            (_, None) => {}
+        }
+    }
+}

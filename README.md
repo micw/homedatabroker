@@ -2,6 +2,16 @@
 
 This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
 
+## Offline configuration check
+
+```sh
+cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
+```
+
+Only `dummy` inputs and `console` outputs are currently supported. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+
+Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
+
 ## Java reference (not Rust feature claims)
 
 This is a middleware that will be able to read metrics from various sources, transform/aggregate it and write it back to various targets.
