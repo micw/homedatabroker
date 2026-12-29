@@ -53,7 +53,10 @@ jobs:
   publish:
     needs: check
     if: needs.check.outputs.publish == 'true'
-    concurrency: rust-image-publish
+    concurrency:
+      group: rust-image-publish
+      # An older check finishing late must not evict the newest pending job.
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
