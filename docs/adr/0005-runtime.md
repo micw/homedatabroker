@@ -25,20 +25,21 @@ flowchart LR
 
 ## Connection and health contract
 
-MQTT: `Connecting → Subscribing → Ready`. A TCP connection or CONNACK alone is insufficient. Verify successful SUBACK results for **all** configured filters of the current connection. On loss, timeout or refusal clear readiness immediately, invalidate old acknowledgements, then reconnect and resubscribe with cancellable capped exponential backoff and jitter. Avoid tight loops on repeated authentication failures. A quiet solar installation at night is not a failed connection. Process valid early publishes even while waiting for the last acknowledgement.
+Separate **process liveness**, **pod readiness** and **component telemetry**. Neither probe contacts remote services or waits for the first observation.
 
-Keep a bounded snapshot per configured component, not per device label: state, last success, last failure category, reconnect count, queue occupancy and dropped sample count. Health reads are local, never network probes to dependencies. Omit credentials and raw payloads.
+- **Live:** the runtime and critical tasks can make local progress. Supervise unexpected exits and panics; fail the process rather than serve a false green status. A stalled executor must time out the probe. For a stuck critical task on an otherwise responsive executor, check progress against a local watchdog deadline, not the age of the last measurement. Healthy idle waits and reconnect backoff must remain distinguishable from a hang. Network operations need bounded timeouts.
+- **Ready:** live, local startup complete and not stopping. A replacement can take over once its plan is valid, local workers and queues are running, and any configured web listener can serve requests. A bad local configuration or failed listener bind fails startup. Never gate web traffic or a rollout on an unrelated external interface, including one unavailable from the beginning.
+- **Telemetry:** keep bounded state per configured component, not per device label. Expose connection state, last success, failure category, reconnects, queue occupancy and dropped batches/samples via monitoring later. Exclude credentials and raw payloads. MQTT acknowledgement is not proof of HTTPS delivery.
 
-| Condition | Live | Ready | Recovery |
+| Condition | Live | Ready | Response |
 |---|---|---|---|
-| Starting, MQTT disconnected or partly subscribed | yes | no | all subscriptions confirmed |
-| Subscribed, workers accepting work, no samples yet | yes | yes | no first POST required |
-| Temporary HTTPS failure, still buffering | yes | yes, degraded | confirmed send |
-| Permanent delivery failure or capacity exhausted | yes | no | worker succeeds and has capacity again |
-| Shutdown | yes until exit | no | none |
-| Unexpected critical task exit or panic | fail process | no | external restart |
+| Local initialization in progress | yes once responsive | no | wait for local startup |
+| Running, MQTT disconnected, partly subscribed or quiet | yes | yes | retry connection/subscription if needed |
+| Running, HTTPS unavailable, credentials refused or queue full | yes | yes | monitor failures and drops; keep other services running |
+| Shutdown | yes while responsive | no | drain until deadline |
+| Internal hang or unexpected critical task exit | no / timeout / process exit | no | external restart |
 
-All configured bridge inputs and outputs are required initially. Readiness is the conjunction of their conditions and a running lifecycle; a successful worker must not clear another worker's failure. Latch congestion when the item or byte budget is exhausted or a delivery cannot fit. Clear it after a successful send with both budgets at or below half used. A single oversized delivery that cannot fit an empty queue is an input-limit error, not queue congestion. Track historical drops separately from current health. MQTT acknowledgements are not confirmation of HTTPS delivery. Expose `/health/live` and `/health/ready` (200 or 503) and keep `/healthcheck` as a liveness alias when HTTP is added. A stalled executor should time out the local probe. A remote outage must not cause a liveness restart.
+When HTTP is added, expose `/health/live` and `/health/ready` (200 or 503 when responsive); keep `/healthcheck` as a liveness alias. Do not equate MQTT state with pod readiness. MQTT goes `Connecting → Subscribing → Subscribed` only after successful SUBACKs for **all** filters on the current connection. On disconnect, timeout or refusal invalidate old acknowledgements, then reconnect and resubscribe with cancellable capped exponential backoff and jitter. Process valid early publishes while waiting for the last acknowledgement.
 
 ## Shutdown and deployment
 
@@ -48,7 +49,7 @@ Readiness does not pause an MQTT subscriber. The existing Helm deployment has on
 
 ## Verification and later decisions
 
-- With simulated time test partial SUBACK failure, reconnect, stale acknowledgements, quiet periods and cancellation in backoff. Verify independent component transitions and bounded status data.
+- With simulated time test partial SUBACK failure, reconnect, stale acknowledgements, quiet periods and cancellation in backoff. Verify that the API stays usable and both probes succeed when MQTT is offline from startup, a subscription is refused or an output queue fills. Separately stall a critical task while the probe handler is responsive: both probes must fail. Check the transition to unready on shutdown.
 - Stall sink A while sink B receives the same ordered acquisitions. Verify MQTT keepalive, exact per-sink drop counts, bounded memory, no partial deliveries, recovery and unexpected worker exit. Include oversize input and fan-out cases.
 - Test shutdown during reconnect and a hanging POST, including queued and in-flight accounting. Test with loopback Mosquitto and a delayed HTTPS server before shadow operation.
 - Defer exact byte/count limits, HTTP retry classifications, batching thresholds, durability, optional components and transport libraries. Set concrete limits before enabling the live bridge. No blanket task restart or persistent queue in this decision.
