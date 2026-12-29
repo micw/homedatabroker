@@ -1,6 +1,6 @@
 # 0004 — Route solar measurements by name, preserve device identity
 
-**Draft — source ID grammar still open.** Scope: deterministic routing of [measurement batches](0003-measurement-model.md). No runtime, MQTT library, exporter, registry or new CLI behavior in this PR.
+**Accepted by the owner.** Scope: deterministic routing of [measurement batches](0003-measurement-model.md). No runtime, MQTT library, exporter or registry.
 
 ## Why exact rules suffice
 
@@ -37,10 +37,10 @@ outputs:
 
 For `solar/WR17/01/power` with payload `427.5`, the source produces `(solar, power, {type: solar, meter: WR17, channel: "01"})`. The destination series is `power{channel="01",meter="WR17",type="solar"}`. Neither the source ID nor the unit becomes an extra label. Keep the observation's value and timestamp. The narrower input filters for frequency and temperature still apply.
 
-## Proposed rules
+## Rules
 
 1. Select the exact **source and metric name**, case-sensitive, regardless of label set. Keep `source` literal as in Java. `solar.*` is not a wildcard; MQTT `+` belongs to input filtering only. No label predicates or regexes. An unlisted metric is not exported. A new meter on a listed metric needs no config change.
-2. **Pending owner decision:** reserve `.` as the separator in configured source IDs. Split a reference at the first dot only: `mqtt.wetter.temp` means source `mqtt`, metric `wetter.temp`. Allow dots in metric names. This restriction would apply at the configuration boundary, not to the structural key in ADR 0003. The current deployment needs no ID changes, but Java does not explicitly reject dotted source IDs. Record the compatibility exception before enforcing it. Do not require a measurement to have arrived before declaring a route.
+2. Configured source IDs must not contain `.`. This is an approved compatibility exception to Java. Output IDs and metric names are unaffected, as is the structural key in ADR 0003. Split an exact routing reference at the first dot only, requiring both parts: `mqtt.wetter.temp` means source `mqtt`, metric `wetter.temp`. Do not require a measurement to have arrived before declaring a route. Structural validation of legacy console references remains separate from route planning; unknown sources do not trigger inference or a wildcard.
 3. Preserve Java fan-out: for each observation in acquisition order, deliver to **every** matching rule in declaration order. Do not deduplicate observations or stop at the first subscription. Group a destination's matched observations from one acquisition together, retain receipt time, skip empty groups. This does not prescribe HTTP transport batching.
 4. OpenMetrics projection is local to each output metric rule. Preserve the incoming name unless `name` specifies a literal replacement. With `inheritLabels: true` (default), start with a copy of the input labels; with `false`, start empty. Apply explicit `labels` last: manual values override inherited values by key. Never mutate the input or another rule's result. Existing unlabeled inputs with explicit `name` and `labels` produce the same series as before. Dropping or overriding distinguishing labels can collapse series; it does not aggregate their values.
 
