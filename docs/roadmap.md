@@ -3,7 +3,8 @@
 1. Local bootstrap, review process, coding rules and [compatibility contract](adr/0001-migration.md).
 2. [Declarative configuration design and acceptance criteria](adr/0002-config.md).
 3. Offline validation of a small real subset: dummy source and console output, with diagnostic and compatibility tests.
-4. Measurement model, deterministic core, then a running dummy-to-console pipeline.
-5. MQTT, HTTPS, reliability and parallel acceptance before replacing existing services.
+4. [Measurement model](adr/0003-measurement-model.md), then review routing and the deterministic core.
+5. MQTT solar input → labeled measurements → OpenMetrics over HTTPS. Review readiness, reconnects, bounded queues and transport batching before shadow operation.
+6. Add socket-meter JSON and device time, then heating mappings. Compare output series before retiring mqtt2openmetrics; migrate its configuration once, not its syntax. Gas meter excluded from this target.
 
 No release or deployment is implied by these milestones. Protocol selection, scheduling, persistence and delivery guarantees are future decisions.
