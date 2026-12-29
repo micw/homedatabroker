@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 hdb-config = { path = "crates/config" }
+# System timezone and historical offsets for human-readable console timestamps.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Only the application orchestrates async work; config and routing stay synchronous.
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal"] }
 

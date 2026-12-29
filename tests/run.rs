@@ -24,6 +24,7 @@ impl Run {
         // Files let us observe live output without a blocking pipe read or reader join.
         let child = Command::new(env!("CARGO_BIN_EXE_homedatabroker"))
             .current_dir(&dir)
+            .env("TZ", "Europe/Berlin")
             .args(["run", "--config", "config.yaml"])
             .stdout(fs::File::create(dir.join("stdout")).unwrap())
             .stderr(fs::File::create(dir.join("stderr")).unwrap())
@@ -111,6 +112,13 @@ fn periodic_console_routes_only_selected_metrics_and_exits_cleanly_on_sigterm() 
     assert_eq!(run.exit().code(), Some(0), "{}", run.capture("stderr"));
     let stdout = run.capture("stdout");
     assert!(!stdout.contains("dummy.dummy2"), "{stdout}");
+    let stamp = stdout.split_ascii_whitespace().next().unwrap();
+    assert_eq!(stamp.len(), 29, "{stamp}");
+    assert!(
+        stamp.ends_with("+01:00") || stamp.ends_with("+02:00"),
+        "{stamp}"
+    );
+    assert!(stamp.parse::<jiff::Timestamp>().is_ok(), "{stamp}");
 }
 
 #[cfg(unix)]

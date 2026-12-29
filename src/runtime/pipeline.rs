@@ -11,7 +11,7 @@ use std::{
     io::{self, Write},
     sync::{Arc, mpsc},
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::oneshot,
@@ -144,11 +144,9 @@ fn console_thread() -> Result<mpsc::SyncSender<WriteRequest>, &'static str> {
 fn format_batch(batch: &MeasurementBatch) -> Result<Vec<u8>, &'static str> {
     let mut text = Vec::new();
     for m in &batch.measurements {
-        let millis = m
-            .timestamp
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "invalid dummy timestamp")?
-            .as_millis();
+        let timestamp = jiff::Timestamp::try_from(m.timestamp)
+            .map_err(|_| "invalid console timestamp")?
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
         let value = match m.value {
             Value::Float(x) => x.to_string(),
             Value::Integer(x) => x.to_string(),
@@ -156,7 +154,8 @@ fn format_batch(batch: &MeasurementBatch) -> Result<Vec<u8>, &'static str> {
         };
         writeln!(
             text,
-            "{millis} {}.{} = {value} {}",
+            "{} {}.{} = {value} {}",
+            timestamp.strftime("%Y-%m-%dT%H:%M:%S%.3f%:z"),
             m.key.source.0.escape_debug(),
             m.key.name.0.escape_debug(),
             m.unit.as_deref().unwrap_or_default().escape_debug()
