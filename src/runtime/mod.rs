@@ -1,5 +1,12 @@
 //! Local lifecycle for long-lived workers. See ADR 0005.
+pub mod health;
 pub mod queue;
+
+use health::{Health, Worker};
+use std::time::Duration;
+use tokio::time::{self, Instant};
+
+const DRAIN: Duration = Duration::from_secs(20);
 
 use crate::routing::Delivery;
 use std::{collections::HashMap, future::Future, io};
@@ -38,11 +45,26 @@ pub fn dispatch(
 pub struct Supervisor {
     tasks: JoinSet<WorkerResult>,
     stop: watch::Sender<bool>,
+    health: Health,
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.health.fail();
+    }
 }
 
 impl Supervisor {
+    pub fn health(&self) -> Health {
+        self.health.clone()
+    }
+
     /// A source must be cancellation-safe; dropping it closes its producer handles.
-    pub fn source(&mut self, work: impl Future<Output = WorkerResult> + Send + 'static) {
+    pub fn source<F>(&mut self, start: impl FnOnce(Worker) -> F)
+    where
+        F: Future<Output = WorkerResult> + Send + 'static,
+    {
+        let work = start(self.health.register());
         let mut stop = self.stop.subscribe();
         self.tasks.spawn(async move {
             tokio::select! {
@@ -54,7 +76,11 @@ impl Supervisor {
     }
 
     /// Outputs run until their producers are gone and all accepted work is handled.
-    pub fn output(&mut self, work: impl Future<Output = WorkerResult> + Send + 'static) {
+    pub fn output<F>(&mut self, start: impl FnOnce(Worker) -> F)
+    where
+        F: Future<Output = WorkerResult> + Send + 'static,
+    {
+        let work = start(self.health.register());
         let stop = self.stop.subscribe();
         self.tasks.spawn(async move {
             work.await?;
@@ -70,19 +96,43 @@ impl Supervisor {
         if self.tasks.is_empty() {
             return Err("no workers configured");
         }
+        self.health.running(true);
+        let watchdog = async {
+            while self.health.probes().live {
+                time::sleep(Duration::from_secs(1)).await;
+            }
+        };
         let mut result = tokio::select! {
             biased;
             done = self.tasks.join_next() => match done {
                 Some(Ok(Err(reason))) => Err(reason),
                 _ => Err("critical worker failed"),
             },
+            _ = watchdog => Err("worker watchdog expired"),
             _ = shutdown => Ok(()),
         };
-        self.stop.send_replace(true);
-        while let Some(done) = self.tasks.join_next().await {
-            result = result.and(done.unwrap_or(Err("critical worker failed")));
+        let deadline = Instant::now() + DRAIN;
+        if result.is_err() {
+            self.health.fail();
         }
-        result
+        self.health.running(false);
+        self.stop.send_replace(true);
+        loop {
+            match time::timeout_at(deadline, self.tasks.join_next()).await {
+                Ok(Some(done)) => {
+                    result = result.and(done.unwrap_or(Err("critical worker failed")));
+                    if result.is_err() {
+                        self.health.fail();
+                    }
+                }
+                Ok(None) => return result,
+                Err(_) => {
+                    self.health.fail();
+                    self.tasks.shutdown().await;
+                    return result.and(Err("shutdown deadline exceeded"));
+                }
+            }
+        }
     }
 }
 
@@ -109,13 +159,13 @@ mod tests {
         let (signal, stop) = tokio::sync::oneshot::channel();
         let (flushed, observed) = tokio::sync::oneshot::channel();
         let mut tasks = Supervisor::default();
-        tasks.output(async move {
+        tasks.output(|_| async move {
             assert_eq!(rx.recv().await, Some(42));
             assert_eq!(rx.recv().await, None);
             flushed.send(()).unwrap();
             Ok(())
         });
-        tasks.source(async move {
+        tasks.source(|_| async move {
             tx.send(42).await.unwrap();
             signal.send(()).unwrap();
             pending().await
@@ -127,13 +177,13 @@ mod tests {
     #[tokio::test]
     async fn unexpected_completion_error_and_panic_are_fatal() {
         let mut tasks = Supervisor::default();
-        tasks.source(async { Ok(()) });
+        tasks.source(|_| async { Ok(()) });
         assert!(tasks.run(pending()).await.is_err());
         let mut tasks = Supervisor::default();
-        tasks.output(async { Err("failed") });
+        tasks.output(|_| async { Err("failed") });
         assert_eq!(tasks.run(pending()).await, Err("failed"));
         let mut tasks = Supervisor::default();
-        tasks.output(async { panic!("lost worker") });
+        tasks.output(|_| async { panic!("lost worker") });
         assert!(tasks.run(pending()).await.is_err());
     }
 }
