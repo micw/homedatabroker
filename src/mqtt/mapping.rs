@@ -67,7 +67,9 @@ impl Template {
         for part in &self.0 {
             let next = match part {
                 Part::Literal(s) => s.as_str(),
-                Part::Topic(i) => *levels.get(*i)?,
+                // A parent matched by `meter/#` has no second level. The Java
+                // placeholder contract substitutes an empty string in that case.
+                Part::Topic(i) => levels.get(*i).copied().unwrap_or(""),
                 Part::Value => payload,
             };
             if out.len() + next.len() > MAX_FIELD {
@@ -153,7 +155,7 @@ impl Subscription {
         if self
             .topics
             .iter()
-            .any(|Filter(f)| !f.ends_with('#') && f.split('/').count() < required)
+            .all(|Filter(f)| !f.ends_with('#') && f.split('/').count() < required)
         {
             return Err("MQTT TOPIC index exceeds filter depth");
         }

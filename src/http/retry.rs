@@ -23,8 +23,8 @@ impl Failure {
         let response = match result {
             Ok(response) => response,
             Err(error) => {
-                let (outcome, reason, retry) = if tls_error(&error) {
-                    (Outcome::Unsent, "TLS handshake", false)
+                let (outcome, reason, retry) = if error.is_connect() && certificate_error(&error) {
+                    (Outcome::Unsent, "TLS certificate", false)
                 } else if error.is_builder() {
                     (Outcome::Unsent, "request construction", false)
                 } else if error.is_connect() {
@@ -66,10 +66,13 @@ impl Failure {
 
 // io::Error::source skips the immediate inner error (the rustls error
 // itself in tokio-rustls), so follow get_ref for those wrappers.
-fn tls_error(mut err: &(dyn Error + 'static)) -> bool {
+fn certificate_error(mut err: &(dyn Error + 'static)) -> bool {
     loop {
-        if err.is::<rustls::Error>() {
-            return true;
+        if let Some(reason) = err.downcast_ref::<rustls::Error>() {
+            return matches!(
+                reason,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented
+            );
         }
         let Some(next) = err
             .downcast_ref::<std::io::Error>()

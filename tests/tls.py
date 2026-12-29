@@ -57,6 +57,10 @@ class Collector(BaseHTTPRequestHandler):
     received = False
 
     def do_POST(self):
+        # The dummy leg supplies a complete HTTP pair, the MQTT leg none.
+        expected = [] if self.server == 'mqtt' else ['Basic c3VuOnNhbXBsZQ==']
+        if self.headers.get_all('Authorization', []) != expected:
+            raise AssertionError('unexpected HTTPS authentication')
         size = int(self.headers['Content-Length'])
         if self.path != '/import' or not 0 < size <= 1024:
             raise AssertionError('unexpected request')
@@ -71,12 +75,14 @@ class Collector(BaseHTTPRequestHandler):
 def check(context, roots, source=DUMMY):
     with socket.create_server((HOST, 0)) as listener:
         listener.settimeout(8)
+        credentials = 'username: sun\n    password: sample' if source == DUMMY else ''
         Path('test.yaml').write_text(f"""sources:
   - id: input
     {source}
 outputs:
   - id: collector
     type: openmetrics
+    {credentials}
     url: https://{HOST}:{listener.getsockname()[1]}/import
     batch: {{maxSamples: 1}}
     metrics: [{{source: input.power}}]

@@ -38,8 +38,8 @@ impl Mqtt {
             options.set_transport(transport);
         }
         if let (Some(user), Some(password)) = (&self.mqtt_username, &self.mqtt_password)
-            && !user.trim().is_empty()
-            && !password.trim().is_empty()
+            && !crate::java_blank(user)
+            && !crate::java_blank(password)
         {
             options.set_credentials(user, password.clone());
         }

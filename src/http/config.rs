@@ -90,6 +90,18 @@ impl OpenMetrics {
 
 struct Endpoint(Url);
 
+// The URL library normalizes dot segments (including encoded '..'). Refuse
+// silently changing the import path or tenant query supplied by the operator.
+fn target_unchanged(authority_and_target: &str, url: &Url) -> bool {
+    let target = authority_and_target
+        .find(['/', '?'])
+        .map_or("", |i| &authority_and_target[i..]);
+    let (path, query) = target
+        .split_once('?')
+        .map_or((target, None), |(path, q)| (path, Some(q)));
+    url.path() == if path.is_empty() { "/" } else { path } && url.query() == query
+}
+
 impl Config for Endpoint {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let value = c.scalar(errors)?;
@@ -103,6 +115,7 @@ impl Config for Endpoint {
             && let Ok(url) = Url::parse(value)
             && matches!(url.scheme(), "http" | "https")
             && url.has_host()
+            && target_unchanged(rest, &url)
             && url.username().is_empty()
             && url.password().is_none()
             && url.as_str().len() <= u16::MAX as usize
@@ -111,7 +124,7 @@ impl Config for Endpoint {
         }
         c.error(
             errors,
-            "expected absolute HTTP(S) URL without userinfo or fragment",
+            "expected absolute HTTP(S) URL without userinfo, fragment or path/query normalization",
         );
         None
     }

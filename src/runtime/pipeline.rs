@@ -163,10 +163,7 @@ pub async fn run_with_probes(
     drop(outputs); // Only sources may keep the queues open during shutdown.
     let result = if let Some(listener) = listener {
         let health = tasks.health();
-        tokio::select! {
-            status = tasks.run(shutdown) => status,
-            status = super::probes::serve(listener, health) => status,
-        }
+        supervise(tasks, shutdown, super::probes::serve(listener, health)).await
     } else {
         tasks.run(shutdown).await
     };
@@ -190,6 +187,46 @@ pub async fn run_with_probes(
         Ok(()) => Ok(report),
         Err(reason) => Err(format!("{reason}\n{report}")),
     }
+}
+
+// Even a terminal listener error must stop producers and drain accepted data.
+async fn supervise(
+    tasks: Supervisor,
+    shutdown: impl Future<Output = ()>,
+    probes: impl Future<Output = WorkerResult>,
+) -> WorkerResult {
+    let (fail, failed) = oneshot::channel();
+    let health = tasks.health();
+    let supervised = tasks.run(async {
+        tokio::select! { _ = shutdown => (), _ = failed => () }
+    });
+    tokio::pin!(supervised);
+    tokio::select! {
+        result = &mut supervised => result,
+        result = probes => {
+            health.fail();
+            let _ = fail.send(());
+            let drain = supervised.await;
+            result.and(drain).and(Err("health listener stopped"))
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn probe_failure_does_not_cancel_drain() {
+    let mut tasks = Supervisor::default();
+    let (finish, drained) = oneshot::channel();
+    tasks.output(|_| async move {
+        time::sleep(Duration::from_secs(2)).await;
+        finish.send(()).unwrap();
+        Ok(())
+    });
+    let result = supervise(tasks, std::future::pending(), async {
+        Err("listener failure")
+    })
+    .await;
+    assert_eq!(result, Err("listener failure"));
+    drained.await.unwrap();
 }
 
 async fn produce(

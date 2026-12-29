@@ -40,7 +40,15 @@ pub(super) async fn serve(listener: TcpListener, health: Health) -> Result<(), &
                 done.map_err(|_| "health handler failed")?;
             }
             accepted = listener.accept(), if clients.len() < 32 => {
-                let (stream, _) = accepted.map_err(|_| "health listener failed")?;
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotConnected) => return Err("health listener failed"),
+                    Err(_) => {
+                        // A peer may abort between queuing the connection and accept().
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let state = health.clone();
                 clients.spawn(async move {
                     let service = service_fn(move |request| std::future::ready(response(&state, request)));

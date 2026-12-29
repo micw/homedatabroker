@@ -47,6 +47,26 @@ fn batch(n: usize) -> MeasurementBatch {
 }
 
 #[test]
+fn never_silently_change_the_http_request_target() {
+    for path in ["/tenant/%2e%2e/import", "/tenant/../import", "/./x"] {
+        let errors = decode(&format!(
+            "url: https://example.invalid{path}\nmetrics: [{{source: d.p}}]"
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(errors[0].path, "outputs[1].url");
+    }
+    for path in ["", "?tenant=x", "/v1/import?x=a%20b", "/a%2Fb"] {
+        assert!(
+            decode(&format!(
+                "url: https://example.invalid{path}\nmetrics: [{{source: d.p}}]"
+            ))
+            .is_ok()
+        );
+    }
+}
+
+#[test]
 fn old_yaml_defaults_partial_overrides_and_marked_errors() {
     let old = "url: https://example.invalid/import?q=a%20b\nmetrics: [{source: d.p}]";
     let config = decode(old).unwrap();
@@ -84,7 +104,8 @@ async fn invalid_siblings_do_not_hide_valid_history() {
     m[5].key.labels = [
         ("meter".into(), "a\n\"\\µ".into()),
         ("channel".into(), "01".into()),
-        ("omit".into(), " ".into()),
+        ("omit".into(), "\u{1c}".into()),
+        ("kept".into(), "\u{a0}".into()),
     ]
     .into();
     let (tx, mut rx, stats) = queue::channel(10, 100000).unwrap();
@@ -97,7 +118,7 @@ async fn invalid_siblings_do_not_hide_valid_history() {
         concat!(
             "p -9223372036854775808 1\n",
             "p 18446744073709551615 1\n",
-            "p{channel=\"01\",meter=\"a\\n\\\"\\\\µ\"} 1.0000000000000002 -1\n"
+            "p{channel=\"01\",kept=\"\u{a0}\",meter=\"a\\n\\\"\\\\µ\"} 1.0000000000000002 -1\n"
         )
     );
     assert_eq!(stats.snapshot().invalid_samples, 3);

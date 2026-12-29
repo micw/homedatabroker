@@ -37,8 +37,8 @@ impl OpenMetrics {
             .post(self.url)
             .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
         if let (Some(user), Some(password)) = (self.username, self.password)
-            && !user.trim().is_empty()
-            && !password.trim().is_empty()
+            && !crate::java_blank(&user)
+            && !crate::java_blank(&password)
         {
             post = post.basic_auth(user, Some(password));
         }

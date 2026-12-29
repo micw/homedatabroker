@@ -42,10 +42,14 @@ pub(crate) fn notice(message: String) {
 
 /// The synchronous CLI only enters Tokio for commands doing actual work.
 pub fn block_on<T>(work: impl Future<Output = T>) -> io::Result<T> {
-    Ok(tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(work))
+        .build()?;
+    let result = runtime.block_on(work);
+    // The supervisor already drained the workers. A cancelled DNS lookup or
+    // native root load on Tokio's blocking pool must not extend that deadline.
+    runtime.shutdown_background();
+    Ok(result)
 }
 
 /// An error denotes a local worker failure. Remote errors belong inside the worker.

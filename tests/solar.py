@@ -8,6 +8,7 @@ import argparse
 import base64
 import os
 import socket
+import signal
 import subprocess
 import tempfile
 import threading
@@ -251,7 +252,12 @@ class Solar(unittest.TestCase):
             self.assertNotIn(secret, diagnostics)
 
 
+def cancel(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, cancel)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default=Solar.binary)
     Solar.binary = parser.parse_args().binary

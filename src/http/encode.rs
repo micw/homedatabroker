@@ -22,7 +22,7 @@ pub(super) fn metric_name(text: &str) -> bool {
 pub(super) fn valid_labels(labels: &Labels) -> bool {
     labels
         .keys()
-        .all(|k| !k.contains(['\n', '\r']) && (k.trim().is_empty() || identifier(k, false)))
+        .all(|k| !k.contains(['\n', '\r']) && (crate::java_blank(k) || identifier(k, false)))
 }
 
 fn unix_seconds(time: SystemTime) -> i128 {
@@ -38,7 +38,7 @@ fn line(out: &mut impl Write, sample: &Measurement) -> fmt::Result {
     out.write_str(&sample.key.name.0)?;
     let mut first = true;
     for (key, value) in &sample.key.labels {
-        if key.trim().is_empty() || value.trim().is_empty() {
+        if crate::java_blank(key) || crate::java_blank(value) {
             continue;
         }
         out.write_char(if first { '{' } else { ',' })?;

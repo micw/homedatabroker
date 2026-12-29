@@ -156,7 +156,7 @@ fn reject_oversized_configuration_before_routing() {
 async fn credentials_require_both_nonblank_fields() {
     let mut c = config("- topics: [meter]\n  metric: power");
     c.mqtt_username = Some("user".into());
-    for password in [None, Some("  ".into())] {
+    for password in [None, Some("  ".into()), Some("\u{1c}".into())] {
         c.mqtt_password = password;
         let options = c.options().await.unwrap();
         assert_eq!(options.broker().tcp_address(), Some(("127.0.0.1", 1883)));
@@ -230,6 +230,21 @@ fn overlapping_filters_preserve_mapping_order_identity_and_retention_policy() {
     let retained = c.acquisition("solar", &p).unwrap().measurements;
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].key, samples[1].key);
+}
+
+#[test]
+fn shorter_topic_preserves_samples_with_optional_unit() {
+    for filters in ["['meter/#']", "[meter, 'meter/+']"] {
+        let c = config(&format!(
+            "- topics: {filters}\n  metric: power\n  unit: $(TOPIC:2)"
+        ));
+        for (topic, expected) in [("meter", None), ("meter/W", Some("W"))] {
+            let m = c
+                .acquisition("solar", &Publish::new(topic, QoS::AtMostOnce, "7"))
+                .unwrap();
+            assert_eq!(m.measurements[0].unit.as_deref(), expected);
+        }
+    }
 }
 
 #[test]

@@ -39,6 +39,7 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Default)]
 struct Losses {
+    sequence: u64,
     last_report: Option<Instant>,
     batches: u64,
     samples: u64,
@@ -67,12 +68,19 @@ impl State {
         {
             return None;
         }
+        losses.sequence = losses.sequence.saturating_add(1);
         losses.last_report = Some(now);
         Some(*losses)
     }
 
     fn recovered(&mut self) -> Option<Losses> {
-        (self.losses.batches != 0).then(|| std::mem::take(&mut self.losses))
+        if self.losses.batches == 0 {
+            return None;
+        }
+        let mut recovery = std::mem::take(&mut self.losses);
+        recovery.sequence = recovery.sequence.saturating_add(1);
+        self.losses.sequence = recovery.sequence;
+        Some(recovery)
     }
 }
 
@@ -85,6 +93,8 @@ impl Stats {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// During concurrent receiver teardown a reserved delivery can still be
+    /// settling. Final accounting is valid after joining *all* senders and workers.
     pub fn snapshot(&self) -> Snapshot {
         self.lock().counts
     }
@@ -163,8 +173,9 @@ impl Sender {
     fn report(&self, event: &str, losses: Losses) {
         if let Some(id) = &self.id {
             crate::runtime::notice(format!(
-                "output {}: {event} dropped_batches={} dropped_samples={} full={} oversize={}",
+                "output {}: {event} sequence={} dropped_batches={} dropped_samples={} full={} oversize={}",
                 id.escape_debug(),
+                losses.sequence,
                 losses.batches,
                 losses.samples,
                 losses.batches - losses.oversize,
@@ -514,6 +525,7 @@ mod tests {
             (recovered.batches, recovered.samples, recovered.oversize),
             (103, 304, 100)
         );
+        assert!(first.sequence < summary.sequence && summary.sequence < recovered.sequence);
         assert!(state.recovered().is_none());
         assert_eq!(state.dropped(now, 1, Reject::Oversize).unwrap().batches, 1);
         assert_eq!(state.counts.dropped_batches, 104);

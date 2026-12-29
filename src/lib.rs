@@ -6,6 +6,19 @@ pub mod mqtt;
 pub mod routing;
 pub mod runtime;
 
+/// Apache StringUtils.isBlank uses Java Character.isWhitespace, not Unicode White_Space.
+fn java_blank(text: &str) -> bool {
+    text.chars().all(|c| matches!(c, '\t'..='\r' | '\u{001c}'..=' ' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{205f}' | '\u{3000}'))
+}
+
+#[test]
+fn java_blank_distinguishes_control_and_nonbreaking_spaces() {
+    assert!(java_blank("\u{1c}\t\u{2003}"));
+    assert!(!java_blank("\u{a0}"));
+    assert!(!java_blank("\u{2007}"));
+    assert!(!java_blank("\u{202f}"));
+}
+
 use hdb_config::{
     Config, Cursor, Diagnostic, Errors, Record,
     yaml::{self, Kind},
