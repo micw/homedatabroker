@@ -36,6 +36,42 @@ fn validate(root: &str, includes: &[(&str, &str)], expected: i32) -> String {
 }
 
 #[test]
+fn diagnostics_never_expand_aliased_secrets_or_print_malformed_keys() {
+    let preamble = "sources: [{type: other, id: x, enabled: false, password: &pw secret-token}]\n";
+    for suffix in [
+        "*pw : 1",
+        "outputs: [{type: console, id: x, metrics: [{source: a, *pw : xyz}]}]",
+        "outputs: [{type: console, id: x, metrics: [{source: a}], password:secret-token}]",
+        "\"bad\\nforged\": 1",
+    ] {
+        let errors = validate(&format!("{preamble}{suffix}"), &[], 1);
+        assert_eq!(errors.lines().count(), 1, "{errors}");
+    }
+}
+
+#[test]
+fn bad_utf8_counts_towards_the_total_input_budget() {
+    let dir = env::temp_dir().join(format!("hdb-budget-{}", process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("root.yaml"),
+        format!("includes:\n{}", "  - bad.yaml\n".repeat(10)),
+    )
+    .unwrap();
+    fs::write(dir.join("bad.yaml"), vec![0xff; 1024 * 1024]).unwrap();
+    let output = Command::new(BROKER)
+        .current_dir(&dir)
+        .args(["validate", "--config", "root.yaml"])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(errors.matches("cannot read UTF-8").count(), 7);
+    assert_eq!(errors.matches("size limit").count(), 3);
+}
+
+#[test]
 fn usage_is_not_a_configuration_error() {
     for args in [
         vec!["validate"],

@@ -39,7 +39,7 @@ impl fmt::Display for Diagnostic {
         write!(
             f,
             "{}:{}:{}: {}: {}",
-            self.file.display(),
+            self.file.to_string_lossy().escape_debug(),
             self.line,
             self.column,
             self.path,
@@ -122,7 +122,7 @@ impl<'a> Cursor<'a> {
                 continue;
             };
             if entries.insert(name, (k, v)).is_some() {
-                self.child(k, format!("{}.{name}", self.path))
+                self.child(k, format!("{}.{}", self.path, k.diagnostic_key()))
                     .error(errors, "duplicate field");
             }
         }
@@ -198,9 +198,12 @@ impl<'a> Fields<'a> {
     }
 
     pub fn finish(self, errors: &mut Errors) {
-        for (name, (key, _)) in self.entries {
+        for (key, _) in self.entries.into_values() {
             self.parent
-                .child(key, format!("{}.{name}", self.parent.path))
+                .child(
+                    key,
+                    format!("{}.{}", self.parent.path, key.diagnostic_key()),
+                )
                 .error(errors, "unknown field");
         }
     }

@@ -96,16 +96,21 @@ impl Loader {
         if !real.is_file() {
             return error(&mut self.errors, "expected a regular file");
         }
-        let mut text = String::new();
-        let Ok(size) = File::open(&real).and_then(|f| f.take(MIB + 1).read_to_string(&mut text))
-        else {
-            return error(&mut self.errors, "cannot read UTF-8 configuration");
-        };
-        self.bytes += size as u64;
-        if size as u64 > MIB || self.bytes > 8 * MIB {
+        let remaining = (8 * MIB).saturating_sub(self.bytes).min(MIB);
+        if remaining == 0 {
             return error(&mut self.errors, "configuration size limit exceeded");
         }
-        let root = match yaml::parse(&text) {
+        // Charge partial reads and malformed UTF-8 too. One extra byte detects overflow.
+        let mut data = Vec::new();
+        let read = File::open(&real).and_then(|f| f.take(remaining + 1).read_to_end(&mut data));
+        self.bytes += data.len() as u64;
+        if data.len() as u64 > remaining {
+            return error(&mut self.errors, "configuration size limit exceeded");
+        }
+        let (Ok(_), Ok(text)) = (read, std::str::from_utf8(&data)) else {
+            return error(&mut self.errors, "cannot read UTF-8 configuration");
+        };
+        let root = match yaml::parse(text) {
             Ok(node) => node,
             Err(e) => {
                 return self.errors.push(Diagnostic {
@@ -138,7 +143,7 @@ impl Loader {
                 continue;
             };
             if !matches!(section.as_str(), "includes" | "sources" | "outputs") {
-                root.child(k, section.clone())
+                root.child(k, k.diagnostic_key().into())
                     .error(&mut self.errors, "unknown section");
                 continue;
             }

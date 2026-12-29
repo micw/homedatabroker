@@ -12,6 +12,7 @@ pub struct Node {
     pub line: usize,
     pub column: usize,
     pub kind: Kind,
+    from_alias: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +120,7 @@ impl<'a> Reader<'a> {
                     line: mark.line(),
                     column: mark.col() + 1,
                     kind: target.kind.clone(),
+                    from_alias: true,
                 });
             }
             _ => return Err(error(mark, "expected YAML value")),
@@ -127,6 +129,7 @@ impl<'a> Reader<'a> {
             line: mark.line(),
             column: mark.col() + 1,
             kind,
+            from_alias: false,
         };
         node.reserve(&mut self.remaining, mark)?;
         if anchor != 0 {
@@ -138,6 +141,20 @@ impl<'a> Reader<'a> {
 }
 
 impl Node {
+    /// A key can be an alias to a secret or a mistyped `password:value` pair.
+    /// Only echo literal identifier-shaped keys in diagnostic paths.
+    pub fn diagnostic_key(&self) -> &str {
+        if let Kind::Scalar(name) = &self.kind
+            && !self.from_alias
+            && (1..=80).contains(&name.len())
+            && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            name
+        } else {
+            "<key>"
+        }
+    }
+
     fn reserve(&self, remaining: &mut usize, mark: Marker) -> Result<(), ParseError> {
         let text = match &self.kind {
             Kind::Scalar(s) => s.len(),
