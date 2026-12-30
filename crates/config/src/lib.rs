@@ -160,12 +160,19 @@ impl<'a> Fields<'a> {
             .child(node, format!("{}.{name}", self.parent.path))
     }
 
+    /// Consume a field whose decoding depends on other fields of this record.
+    pub fn take(&mut self, name: &str) -> Option<Cursor<'a>> {
+        let (_, node) = self.entries.remove(name)?;
+        Some(
+            self.parent
+                .child(node, format!("{}.{name}", self.parent.path)),
+        )
+    }
+
     pub fn read<T: Config>(&mut self, name: &str, errors: &mut Errors) -> Option<T> {
-        let at = self.location(name);
-        if self.entries.remove(name).is_some() {
-            T::decode(at, errors)
-        } else {
-            T::missing(at, errors)
+        match self.take(name) {
+            Some(at) => T::decode(at, errors),
+            None => T::missing(self.location(name), errors),
         }
     }
 

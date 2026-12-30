@@ -31,11 +31,22 @@ impl Config for TimeField {
 }
 
 fn device_time(text: &str, zone: &TimeZone) -> Option<SystemTime> {
+    // Jiff also accepts compact dates, offsets beyond ISO's civil range and
+    // clamps :60 to :59. A bad device clock must not invent an observation time.
+    if !matches!(text.as_bytes().get(10), Some(b'T' | b't'))
+        || text.as_bytes().get(13) != Some(&b':')
+        || text.get(16..19) == Some(":60")
+    {
+        return None;
+    }
     let parts = Pieces::parse(text).ok()?;
     let dt = parts.date().to_datetime(parts.time()?);
     // Explicit offsets win. Avoid looking up arbitrary zone names from the wire.
     let stamp = match parts.offset() {
-        Some(offset) => offset.to_numeric_offset().to_timestamp(dt),
+        Some(offset) if offset.to_numeric_offset().seconds().abs() <= 18 * 3600 => {
+            offset.to_numeric_offset().to_timestamp(dt)
+        }
+        Some(_) => return None,
         None if parts.time_zone_annotation().is_none() => zone.to_timestamp(dt),
         None => return None,
     };
@@ -56,7 +67,16 @@ fn berlin_gap_overlap_and_absolute_instants() {
             SystemTime::try_from(utc.parse::<jiff::Timestamp>().unwrap()).unwrap()
         );
     }
-    for bad in ["2024-01-01", "2024-02-31T09:00:00", "1700000000", "bad"] {
+    for bad in [
+        "2024-01-01",
+        "2024-02-31T09:00:00",
+        "1700000000",
+        "bad",
+        "2024-01-01T10:00:60Z",
+        "2024-01-01T10:00:60",
+        "2024-01-01T10:00:00+24:00",
+        "2024-01-01T10:00:00-18:01",
+    ] {
         assert_eq!(device_time(bad, &berlin), None);
     }
 }

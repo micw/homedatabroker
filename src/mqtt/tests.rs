@@ -127,11 +127,12 @@ fn reject_invalid_fields_at_their_yaml_paths() {
         );
     }
     for metric in ["''", "$(TOPIC:2)", "$(UNIT)"] {
-        let c = decode(&format!(
+        let errors = decode(&format!(
             "mqttHost: mqtt\nsubscribe: [{{topics: [single], metric: {metric}}}]"
         ))
+        .err()
         .unwrap();
-        assert!(c.validate().is_err());
+        assert_eq!(errors[0].path, "sources[0].subscribe[0].metric");
     }
 }
 
@@ -305,11 +306,18 @@ fn time_requires_a_json_field_and_json_extraction() {
         assert_eq!(err[0].path, "sources[0].subscribe[0].time");
     }
     for field in ["time: $(JSON:Time)", "unit: $(JSON:KEY)"] {
-        let c = decode(&format!(
+        let errors = decode(&format!(
             "mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metric: x\n  {field}"
         ))
+        .err()
         .unwrap();
-        assert!(c.validate().is_err());
+        assert_eq!(
+            errors[0].path,
+            format!(
+                "sources[0].subscribe[0].{}",
+                field.split_once(':').unwrap().0
+            )
+        );
     }
 }
 
@@ -410,6 +418,87 @@ fn ambiguous_and_empty_mappings_fail_at_the_subscription() {
         .unwrap();
         assert_eq!(errors[0].path, format!("sources[0].subscribe[0].{field}"));
     }
+}
+
+#[test]
+fn list_diagnostics_point_at_each_invalid_mapping_field() {
+    let errors=decode("mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metrics:\n    - name: ok\n    - name: ''\n    - name: z\n      value: bad\n    - name: x\n      unit: $(JSON:field)\n      time: $(JSON:Time)\n    - name: $(TOPIC:2)").err().unwrap();
+    let marks: Vec<_> = errors
+        .iter()
+        .map(|e| {
+            (
+                e.line,
+                e.path
+                    .strip_prefix("sources[0].subscribe[0].metrics")
+                    .unwrap(),
+            )
+        })
+        .collect();
+    for mark in [
+        (6, "[1].name"),
+        (8, "[2].value"),
+        (10, "[3].unit"),
+        (11, "[3].time"),
+        (12, "[4].name"),
+    ] {
+        assert!(marks.contains(&mark), "{marks:?}");
+    }
+}
+
+#[test]
+fn explicit_heating_sized_lists_do_not_multiply_by_leaf_count() {
+    let mut mappings = String::new();
+    for (index, count) in [35, 14, 4, 22, 5].into_iter().enumerate() {
+        mappings.push_str(&format!("- topics: [device/{index}]\n  extract: JSON\n  labels: {{source: '$(TOPIC:2)'}}\n  metrics:\n"));
+        for n in 0..count {
+            mappings.push_str(&format!("    - name: reading\n      value: $(JSON:v{n})\n      labels: {{parameter: v{n}}}\n"));
+        }
+    }
+    let c = config(&mappings);
+    let payload: serde_json::Value = (0..35)
+        .map(|i| (format!("v{i}"), serde_json::Value::from(i)))
+        .collect();
+    for (index, count) in [35, 14, 4, 22, 5].into_iter().enumerate() {
+        let batch = c
+            .acquisition(
+                "mqtt",
+                &Publish::new(
+                    format!("device/{index}"),
+                    QoS::AtLeastOnce,
+                    payload.to_string(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(batch.measurements.len(), count);
+        for (i, sample) in batch.measurements.iter().enumerate() {
+            assert_eq!(sample.key.labels["source"], index.to_string());
+            assert_eq!(sample.key.labels["parameter"], format!("v{i}"));
+            assert_eq!(sample.value, Value::Integer(i as i64));
+        }
+    }
+}
+
+#[test]
+fn explicit_root_escapes_the_legacy_key_and_selects_packet_time() {
+    let c = config(
+        "- topics: [m]\n  extract: JSON\n  metric: x\n  value: $(JSON:$.KEY)\n  time: $(JSON:$.Time)",
+    );
+    let m = c
+        .acquisition(
+            "s",
+            &Publish::new(
+                "m",
+                QoS::AtMostOnce,
+                r#"{"$":{"Time":"2024-01-01T00:00:00Z"},"KEY":2,"Time":"2025-01-01T00:00:00Z"}"#,
+            ),
+        )
+        .unwrap()
+        .measurements;
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        m[0].timestamp,
+        std::time::UNIX_EPOCH + Duration::from_secs(1735689600)
+    );
 }
 
 #[test]

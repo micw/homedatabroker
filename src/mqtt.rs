@@ -8,7 +8,7 @@ mod tests;
 
 pub use connection::run;
 
-use hdb_config::{Config, Cursor, Errors};
+use hdb_config::{Config, Cursor, Errors, Fields, Record};
 use mapping::{LabelTemplates, Template};
 use rumqttc::{QoS, SubscribeFilter, tokio_rustls::rustls::pki_types::ServerName};
 
@@ -50,7 +50,6 @@ struct SubscriptionConfig {
     time: Option<json::TimeField>,
     metric: Option<Template>,
     value: Option<Template>,
-    metrics: Option<Vec<MetricConfig>>,
     unit: Option<Template>,
     #[config(default = LabelTemplates::default())]
     labels: LabelTemplates,
@@ -67,38 +66,84 @@ struct MetricConfig {
     labels: LabelTemplates,
 }
 
+// Keep marks only while binding; the runtime plan does not borrow the YAML tree.
+struct Locations<'a> {
+    name: Cursor<'a>,
+    value: Cursor<'a>,
+    labels: Cursor<'a>,
+    unit: Cursor<'a>,
+    time: Cursor<'a>,
+}
+
+impl<'a> Locations<'a> {
+    fn new(fields: &Fields<'a>, name: &str) -> Self {
+        Self {
+            name: fields.location(name),
+            value: fields.location("value"),
+            labels: fields.location("labels"),
+            unit: fields.location("unit"),
+            time: fields.location("time"),
+        }
+    }
+}
+
 impl Config for Subscription {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
-        let fields = c.fields(errors)?;
+        let mut fields = c.fields(errors)?;
+        let common = Locations::new(&fields, "metric");
         let list = fields.location("metrics");
-        let value = fields.location("value");
-        let cfg = <SubscriptionConfig as hdb_config::Record>::decode_fields(fields, errors)?;
-        let entries = match (cfg.metric, cfg.metrics) {
-            (Some(name), None) => vec![MetricConfig {
-                name,
-                value: cfg.value.unwrap_or_else(Template::value),
-                unit: None,
-                time: None,
-                labels: LabelTemplates::default(),
-            }],
-            (None, Some(_)) if cfg.value.is_some() => {
-                value.error(errors, "put value on each metrics entry");
-                return None;
-            }
-            (None, Some(entries)) if (1..=256).contains(&entries.len()) => entries,
-            (None, Some(_)) => {
+        let entries = fields.take("metrics");
+        let cfg = SubscriptionConfig::decode_fields(fields, errors);
+        let mut metrics = Vec::new();
+        if let Some(cfg) = &cfg {
+            cfg.check_defaults(&common, errors);
+        }
+        if let Some(entries) = entries {
+            let items = entries.items(errors)?;
+            if !(1..=256).contains(&items.len()) {
                 list.error(errors, "expected 1 to 256 metric mappings");
                 return None;
             }
-            _ => {
+            for (index, item) in items.iter().enumerate() {
+                let at = entries.child(item, format!("{}[{index}]", entries.path));
+                let Some(fields) = at.fields(errors) else {
+                    continue;
+                };
+                let location = Locations::new(&fields, "name");
+                let Some(entry) = MetricConfig::decode_fields(fields, errors) else {
+                    continue;
+                };
+                if let Some(cfg) = &cfg {
+                    metrics.push(mapping::Metric::bind(entry, cfg, &location, errors));
+                }
+            }
+            let cfg = cfg.as_ref()?;
+            if cfg.metric.is_some() {
                 list.error(errors, "provide exactly one of metric or metrics");
+            }
+            if cfg.value.is_some() {
+                common
+                    .value
+                    .error(errors, "put value on each metrics entry");
+            }
+            if metrics.len() != items.len() {
                 return None;
             }
-        };
-        let metrics = entries
-            .into_iter()
-            .map(|m| mapping::Metric::new(m, cfg.unit.as_ref(), cfg.time.as_ref(), &cfg.labels))
-            .collect();
+        } else if let Some(cfg) = &cfg {
+            let Some(name) = cfg.metric.clone() else {
+                list.error(errors, "provide exactly one of metric or metrics");
+                return None;
+            };
+            let entry = MetricConfig {
+                name,
+                value: cfg.value.clone().unwrap_or_else(Template::value),
+                unit: None,
+                time: None,
+                labels: LabelTemplates::default(),
+            };
+            metrics.push(mapping::Metric::bind(entry, cfg, &common, errors));
+        }
+        let cfg = cfg?;
         Some(Self {
             topics: cfg.topics,
             qos: cfg.qos,
@@ -211,11 +256,6 @@ impl Mqtt {
             > 256
         {
             return Err("expected at most 256 MQTT metric mappings per source");
-        }
-        for subscription in &self.subscribe {
-            for metric in &subscription.metrics {
-                metric.validate(subscription.extract, &subscription.topics)?;
-            }
         }
         // Fixed header, packet id, then a length and QoS per distinct filter.
         if 7 + self

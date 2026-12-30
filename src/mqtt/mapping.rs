@@ -1,12 +1,17 @@
-use super::{Extract, Filter, MAX_FIELD, MAX_TOPIC, MetricConfig, Mqtt, Retained, json};
+use super::{
+    Extract, Filter, Locations, MAX_FIELD, MAX_TOPIC, MetricConfig, Mqtt, Retained,
+    SubscriptionConfig, json,
+};
 use crate::measurement::{
     Labels, Measurement, MeasurementBatch, MetricKey, MetricName, SourceId, Value,
 };
 use hdb_config::{Config, Cursor, Errors};
 use rumqttc::Publish;
-use std::time::{Instant, SystemTime};
-
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 #[derive(Default, Clone)]
 pub(super) struct Template(Arc<[Part]>);
@@ -163,6 +168,82 @@ pub(super) fn number(text: &str) -> Option<Value> {
     }
 }
 
+impl SubscriptionConfig {
+    fn check_template(&self, t: &Template, at: &Cursor<'_>, errors: &mut Errors) {
+        if self.extract == Extract::Raw
+            && t.0
+                .iter()
+                .any(|p| matches!(p, Part::Key | Part::LegacyKey | Part::Field(_)))
+        {
+            at.error(errors, "KEY and JSON fields require extract: JSON");
+        }
+        let required =
+            t.0.iter()
+                .filter_map(|p| match p {
+                    Part::Topic(i) => Some(i + 1),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+        if self
+            .topics
+            .iter()
+            .all(|Filter(f)| !f.ends_with('#') && f.split('/').count() < required)
+        {
+            at.error(errors, "MQTT TOPIC index exceeds filter depth");
+        }
+    }
+
+    fn check_options(
+        &self,
+        unit: Option<&Template>,
+        time: Option<&json::TimeField>,
+        labels: &LabelTemplates,
+        at: &Locations<'_>,
+        errors: &mut Errors,
+    ) {
+        if self.extract == Extract::Raw && time.is_some() {
+            at.time.error(errors, "time requires extract: JSON");
+        }
+        if let Some(t) = unit {
+            self.check_template(t, &at.unit, errors);
+        }
+        for t in labels.0.values() {
+            self.check_template(t, &at.labels, errors);
+        }
+    }
+
+    pub(super) fn check_defaults(&self, at: &Locations<'_>, errors: &mut Errors) {
+        self.check_options(
+            self.unit.as_ref(),
+            self.time.as_ref(),
+            &self.labels,
+            at,
+            errors,
+        );
+    }
+}
+
+impl MetricConfig {
+    pub(super) fn check(&self, cfg: &SubscriptionConfig, at: &Locations<'_>, errors: &mut Errors) {
+        if self.name.literal().is_some_and(|s| s.trim().is_empty()) {
+            at.name.error(errors, "empty MQTT metric");
+        }
+        if self.value.literal().is_some_and(|s| number(&s).is_none()) {
+            at.value.error(errors, "expected a finite MQTT value");
+        }
+        cfg.check_template(&self.name, &at.name, errors);
+        cfg.check_template(&self.value, &at.value, errors);
+        cfg.check_options(
+            self.unit.as_ref(),
+            self.time.as_ref(),
+            &self.labels,
+            at,
+            errors,
+        );
+    }
+}
+
 pub(super) struct Metric {
     metric: Template,
     value: Template,
@@ -173,19 +254,24 @@ pub(super) struct Metric {
 }
 
 impl Metric {
-    pub(super) fn new(
+    pub(super) fn bind(
         entry: MetricConfig,
-        unit: Option<&Template>,
-        time: Option<&json::TimeField>,
-        labels: &LabelTemplates,
+        cfg: &SubscriptionConfig,
+        at: &Locations<'_>,
+        errors: &mut Errors,
     ) -> Self {
-        let mut merged = labels.clone();
+        entry.check(cfg, at, errors);
+        let mut merged = cfg.labels.clone();
         merged.0.extend(entry.labels.0);
+        if merged.0.len() > 16 {
+            at.labels
+                .error(errors, "expected at most 16 merged MQTT labels");
+        }
         let mut metric = Self {
             metric: entry.name,
             value: entry.value,
-            unit: entry.unit.or_else(|| unit.cloned()).unwrap_or_default(),
-            time: entry.time.or_else(|| time.cloned()),
+            unit: entry.unit.or_else(|| cfg.unit.clone()).unwrap_or_default(),
+            time: entry.time.or_else(|| cfg.time.clone()),
             labels: merged,
             iterate: false,
         };
@@ -209,41 +295,6 @@ impl Metric {
 
     pub(super) fn has_legacy_key(&self) -> bool {
         self.parts().any(|p| matches!(p, Part::LegacyKey))
-    }
-
-    pub(super) fn validate(&self, extract: Extract, topics: &[Filter]) -> Result<(), &'static str> {
-        if self.labels.0.len() > 16 {
-            return Err("expected at most 16 merged MQTT labels");
-        }
-        if self.metric.literal().is_some_and(|s| s.trim().is_empty()) {
-            return Err("empty MQTT metric");
-        }
-        if self.value.literal().is_some_and(|s| number(&s).is_none()) {
-            return Err("expected a finite MQTT value");
-        }
-        if extract == Extract::Raw
-            && (self.time.is_some()
-                || self
-                    .parts()
-                    .any(|p| matches!(p, Part::Key | Part::LegacyKey | Part::Field(_))))
-        {
-            return Err("KEY, JSON fields and time require extract: JSON");
-        }
-        let required = self
-            .parts()
-            .filter_map(|p| match p {
-                Part::Topic(index) => Some(index + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        if topics
-            .iter()
-            .all(|Filter(f)| !f.ends_with('#') && f.split('/').count() < required)
-        {
-            return Err("MQTT TOPIC index exceeds filter depth");
-        }
-        Ok(())
     }
 
     fn sample(
