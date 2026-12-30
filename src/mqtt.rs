@@ -29,8 +29,16 @@ pub struct Mqtt {
     subscribe: Vec<Subscription>,
 }
 
-#[derive(Config)]
 struct Subscription {
+    topics: Vec<Filter>,
+    qos: Level,
+    retained: Retained,
+    extract: Extract,
+    metrics: Vec<mapping::Metric>,
+}
+
+#[derive(Config)]
+struct SubscriptionConfig {
     #[config(non_empty)]
     topics: Vec<Filter>,
     #[config(default = Level(QoS::ExactlyOnce))]
@@ -40,13 +48,65 @@ struct Subscription {
     #[config(default = Extract::Raw)]
     extract: Extract,
     time: Option<json::TimeField>,
-    metric: Template,
-    #[config(default = Template::value())]
-    value: Template,
-    #[config(default = Template::default())]
-    unit: Template,
+    metric: Option<Template>,
+    value: Option<Template>,
+    metrics: Option<Vec<MetricConfig>>,
+    unit: Option<Template>,
     #[config(default = LabelTemplates::default())]
     labels: LabelTemplates,
+}
+
+#[derive(Config)]
+struct MetricConfig {
+    name: Template,
+    #[config(default = Template::value())]
+    value: Template,
+    time: Option<json::TimeField>,
+    unit: Option<Template>,
+    #[config(default = LabelTemplates::default())]
+    labels: LabelTemplates,
+}
+
+impl Config for Subscription {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        let fields = c.fields(errors)?;
+        let list = fields.location("metrics");
+        let value = fields.location("value");
+        let cfg = <SubscriptionConfig as hdb_config::Record>::decode_fields(fields, errors)?;
+        let entries = match (cfg.metric, cfg.metrics) {
+            (Some(name), None) => vec![MetricConfig {
+                name,
+                value: cfg.value.unwrap_or_else(Template::value),
+                unit: None,
+                time: None,
+                labels: LabelTemplates::default(),
+            }],
+            (None, Some(_)) if cfg.value.is_some() => {
+                value.error(errors, "put value on each metrics entry");
+                return None;
+            }
+            (None, Some(entries)) if (1..=256).contains(&entries.len()) => entries,
+            (None, Some(_)) => {
+                list.error(errors, "expected 1 to 256 metric mappings");
+                return None;
+            }
+            _ => {
+                list.error(errors, "provide exactly one of metric or metrics");
+                return None;
+            }
+        };
+        let metrics = entries
+            .into_iter()
+            .map(|m| mapping::Metric::new(m, cfg.unit.as_ref(), cfg.time.as_ref(), &cfg.labels))
+            .collect();
+        Some(Self {
+            topics: cfg.topics,
+            qos: cfg.qos,
+            retained: cfg.retained,
+            extract: cfg.extract,
+            metrics,
+        })
+    }
 }
 
 struct Port(u16);
@@ -141,10 +201,21 @@ impl Mqtt {
         if self.subscribe.len() > 32
             || self.subscribe.iter().map(|s| s.topics.len()).sum::<usize>() > 64
         {
-            return Err("MQTT limit: 32 mappings and 64 filters per source");
+            return Err("MQTT limit: 32 subscriptions and 64 filters per source");
         }
-        for mapping in &self.subscribe {
-            mapping.validate()?;
+        if self
+            .subscribe
+            .iter()
+            .map(|s| s.metrics.len())
+            .sum::<usize>()
+            > 256
+        {
+            return Err("expected at most 256 MQTT metric mappings per source");
+        }
+        for subscription in &self.subscribe {
+            for metric in &subscription.metrics {
+                metric.validate(subscription.extract, &subscription.topics)?;
+            }
         }
         // Fixed header, packet id, then a length and QoS per distinct filter.
         if 7 + self

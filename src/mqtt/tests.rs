@@ -314,6 +314,123 @@ fn time_requires_a_json_field_and_json_extraction() {
 }
 
 #[test]
+fn direct_and_iterated_entries_share_one_document_in_declaration_order() {
+    let c = config(
+        r#"- topics: [meter/+]
+  extract: JSON
+  time: $(JSON:Time)
+  unit: W
+  labels: {meter: '$(TOPIC:2)', field: '$(KEY)', model: '$(JSON:meta.model)'}
+  metrics:
+    - name: first
+      value: $(JSON:ENERGY.Power)
+      labels: {field: power}
+    - name: auto.$(KEY)
+      time: $(JSON:meta.Time)
+      unit: $(JSON:meta.unit)
+    - name: last
+      value: $(JSON:$.KEY)
+      labels: {field: realKey}
+    - name: repeated
+      value: $(JSON:ENERGY.Power)
+"#,
+    );
+    let p = Publish::new(
+        "meter/01",
+        QoS::AtLeastOnce,
+        r#"{"Time":"2024-01-01T00:00:00Z","ENERGY":{"Power":0},"KEY":18446744073709551615,"meta":{"model":"S","unit":"V","Time":"2024-01-01T00:00:01Z"}}"#,
+    );
+    let m = c.acquisition("mqtt", &p).unwrap().measurements;
+    assert_eq!(
+        m.iter().map(|s| s.key.name.0.as_str()).collect::<Vec<_>>(),
+        [
+            "first",
+            "auto.ENERGY.Power",
+            "auto.KEY",
+            "last",
+            "repeated",
+            "repeated"
+        ]
+    );
+    assert!(
+        m.iter()
+            .all(|s| s.key.labels["meter"] == "01" && s.key.labels["model"] == "S")
+    );
+    assert_eq!(m[0].key.labels["field"], "power");
+    assert_eq!(m[0].unit.as_deref(), Some("W"));
+    assert_eq!(m[1].unit.as_deref(), Some("V"));
+    assert_eq!(m[1].timestamp, m[0].timestamp + Duration::from_secs(1));
+    assert_eq!(m[0].timestamp, m[3].timestamp);
+    assert_eq!(m[3].value, Value::Unsigned(u64::MAX));
+    assert_eq!(m[5].key.labels["field"], "KEY");
+    assert_eq!(m[5].value, Value::Integer(0));
+}
+
+#[test]
+fn shorthand_and_list_use_the_same_defaults_and_evaluation() {
+    for spec in [
+        "metric: x\n  value: $(JSON:a.1)",
+        "metrics: [{name: x, value: '$(JSON:a.1)'}]",
+    ] {
+        let c = config(&format!("- topics: [x]\n  extract: JSON\n  {spec}"));
+        let input = |v: &str| c.acquisition("s", &Publish::new("x", QoS::AtMostOnce, v));
+        let m = input(r#"{"a":["1.5",7],"unrelated":4}"#)
+            .unwrap()
+            .measurements;
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].value, Value::Float(1.5));
+        assert!(input(r#"{"a":[null,7]}"#).is_none());
+    }
+    let c = config("- topics: [x]\n  metrics: [{name: a}, {name: b, value: '$(PAYLOAD)'}]");
+    let m = c
+        .acquisition("s", &Publish::new("x", QoS::AtMostOnce, "72"))
+        .unwrap()
+        .measurements;
+    assert_eq!(m.len(), 2);
+    assert!(m.iter().all(|s| s.value == Value::Integer(72)));
+}
+
+#[test]
+fn ambiguous_and_empty_mappings_fail_at_the_subscription() {
+    for (spec, field) in [
+        ("metric: x\n  metrics: [{name: y}]", "metrics"),
+        ("metrics: []", "metrics"),
+        ("value: 2", "metrics"),
+        ("value: 2\n  metrics: [{name: y}]", "value"),
+        ("metrics: [{value: 2}]", "metrics[0].name"),
+        (
+            "metrics: [{name: x, value: '$(JSON:a..b)'}]",
+            "metrics[0].value",
+        ),
+    ] {
+        let errors = decode(&format!(
+            "mqttHost: mqtt\nsubscribe:\n- topics: [x]\n  {spec}"
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(errors[0].path, format!("sources[0].subscribe[0].{field}"));
+    }
+}
+
+#[test]
+fn oversize_and_null_fields_skip_only_dependent_entries() {
+    let c = config(
+        r#"- topics: [x]
+  extract: JSON
+  metrics:
+    - {name: normal, value: '$(JSON:ok)'}
+    - {name: extra, value: '$(JSON:ok)', labels: {id: '$(JSON:id)'}}
+    - {name: other, value: '$(JSON:missing)'}"#,
+    );
+    for id in ["null".to_string(), format!("\"{}\"", "a".repeat(257))] {
+        let p = Publish::new("x", QoS::AtMostOnce, format!(r#"{{"ok":2,"id":{id}}}"#));
+        let m = c.acquisition("s", &p).unwrap().measurements;
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].key.name.0, "normal");
+    }
+}
+
+#[test]
 fn shorter_topic_preserves_samples_with_optional_unit() {
     for filters in ["['meter/#']", "[meter, 'meter/+']"] {
         let c = config(&format!(

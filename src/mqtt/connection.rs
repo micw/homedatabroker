@@ -66,6 +66,15 @@ pub async fn run(
     mut emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
 ) -> WorkerResult {
     source.config.validate()?;
+    if source
+        .config
+        .subscribe
+        .iter()
+        .flat_map(|s| &s.metrics)
+        .any(|m| m.has_legacy_key())
+    {
+        notice("MQTT: $(JSON:KEY) is deprecated, use $(KEY) for iteration".into());
+    }
     let filters = source.config.filters();
     let options = source.config.options().await?;
     let mut backoff = INITIAL;

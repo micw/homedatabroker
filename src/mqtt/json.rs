@@ -5,7 +5,14 @@ use jiff::{fmt::temporal::Pieces, tz::TimeZone};
 use serde_json::value::RawValue;
 use std::{collections::BTreeMap, time::SystemTime};
 
+#[derive(Clone)]
 pub(super) struct TimeField(String);
+
+pub(super) fn path(text: &str) -> Option<&str> {
+    let path = text.strip_prefix("$.").unwrap_or(text);
+    (!path.contains(['(', ')']) && path.split('.').all(|part| !part.trim().is_empty()))
+        .then_some(path)
+}
 
 impl Config for TimeField {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
@@ -14,8 +21,7 @@ impl Config for TimeField {
             && let Some(path) = text
                 .strip_prefix("$(JSON:")
                 .and_then(|s| s.strip_suffix(')'))
-            && !path.contains(['(', ')'])
-            && path.split('.').all(|part| !part.trim().is_empty())
+            && let Some(path) = self::path(path)
         {
             return Some(Self(path.into()));
         }
@@ -56,7 +62,7 @@ fn berlin_gap_overlap_and_absolute_instants() {
 }
 
 #[derive(Default)]
-pub(super) struct Fields(BTreeMap<String, String>);
+pub(super) struct Fields(BTreeMap<String, Option<String>>);
 
 impl Fields {
     pub(super) fn parse(text: &str) -> Option<Self> {
@@ -102,12 +108,7 @@ impl Fields {
                 } else {
                     text.into()
                 };
-                // Empty text is neither a number nor a device timestamp.
-                let value = if value.len() > MAX_FIELD {
-                    String::new()
-                } else {
-                    value
-                };
+                let value = (text != "null" && value.len() <= MAX_FIELD).then_some(value);
                 if self.0.insert(key, value).is_some() {
                     return None;
                 }
@@ -116,14 +117,18 @@ impl Fields {
         Some(())
     }
 
+    pub(super) fn get(&self, path: &str) -> Option<&str> {
+        self.0.get(path)?.as_deref()
+    }
+
     pub(super) fn timestamp(&self, selector: &TimeField) -> Option<SystemTime> {
-        device_time(self.0.get(&selector.0)?, &TimeZone::system())
+        device_time(self.get(&selector.0)?, &TimeZone::system())
     }
 
     pub(super) fn numbers(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .iter()
+            .filter_map(|(key, value)| Some((key.as_str(), value.as_deref()?)))
             .filter(|(_, value)| super::mapping::number(value).is_some())
-            .map(|(key, value)| (key.as_str(), value.as_str()))
     }
 }

@@ -1,4 +1,4 @@
-use super::{Extract, Filter, MAX_FIELD, MAX_TOPIC, Mqtt, Retained, Subscription, json};
+use super::{Extract, Filter, MAX_FIELD, MAX_TOPIC, MetricConfig, Mqtt, Retained, json};
 use crate::measurement::{
     Labels, Measurement, MeasurementBatch, MetricKey, MetricName, SourceId, Value,
 };
@@ -6,19 +6,31 @@ use hdb_config::{Config, Cursor, Errors};
 use rumqttc::Publish;
 use std::time::{Instant, SystemTime};
 
-#[derive(Default)]
-pub(super) struct Template(Vec<Part>);
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Default, Clone)]
+pub(super) struct Template(Arc<[Part]>);
+
+struct Input<'a> {
+    levels: &'a [&'a str],
+    payload: &'a str,
+    fields: Option<&'a json::Fields>,
+    entry: Option<(&'a str, &'a str)>,
+}
 
 enum Part {
     Literal(String),
     Topic(usize),
-    JsonKey,
+    Key,
+    LegacyKey,
+    Field(String),
+    Payload,
     Value,
 }
 
 impl Template {
     pub(super) fn value() -> Self {
-        Self(vec![Part::Value])
+        Self(Arc::new([Part::Value]))
     }
 
     fn parse(mut text: &str) -> Result<Self, &'static str> {
@@ -37,7 +49,13 @@ impl Template {
             match name {
                 "UNIT" => {} // RAW supplies no unit.
                 "VALUE" => parts.push(Part::Value),
-                "JSON:KEY" => parts.push(Part::JsonKey),
+                "KEY" => parts.push(Part::Key),
+                "JSON:KEY" => parts.push(Part::LegacyKey),
+                "PAYLOAD" => parts.push(Part::Payload),
+                _ if name.starts_with("JSON:") => {
+                    let path = json::path(&name[5..]).ok_or("expected JSON field path")?;
+                    parts.push(Part::Field(path.into()));
+                }
                 _ => {
                     let index = name
                         .strip_prefix("TOPIC:")
@@ -45,7 +63,9 @@ impl Template {
                         .and_then(|s| s.parse::<usize>().ok())
                         .and_then(|n| n.checked_sub(1))
                         .filter(|&i| i <= MAX_TOPIC)
-                        .ok_or("expected VALUE, UNIT, JSON:KEY or one-based TOPIC:n")?;
+                        .ok_or(
+                            "expected KEY, VALUE, UNIT, PAYLOAD, JSON:field or one-based TOPIC:n",
+                        )?;
                     parts.push(Part::Topic(index));
                 }
             }
@@ -53,27 +73,34 @@ impl Template {
         if !text.is_empty() {
             parts.push(Part::Literal(text.into()));
         }
-        Ok(Self(parts))
+        Ok(Self(parts.into()))
     }
 
     fn literal(&self) -> Option<String> {
         if self.0.iter().all(|p| matches!(p, Part::Literal(_))) {
-            self.render(&[], "", "")
+            self.render(&Input {
+                levels: &[],
+                payload: "",
+                fields: None,
+                entry: None,
+            })
         } else {
             None
         }
     }
 
-    fn render(&self, levels: &[&str], key: &str, payload: &str) -> Option<String> {
+    fn render(&self, input: &Input<'_>) -> Option<String> {
         let mut out = String::new();
-        for part in &self.0 {
+        for part in self.0.iter() {
             let next = match part {
                 Part::Literal(s) => s.as_str(),
                 // A parent matched by `meter/#` has no second level. The Java
                 // placeholder contract substitutes an empty string in that case.
-                Part::Topic(i) => levels.get(*i).copied().unwrap_or(""),
-                Part::JsonKey => key,
-                Part::Value => payload,
+                Part::Topic(i) => input.levels.get(*i).copied().unwrap_or(""),
+                Part::Key | Part::LegacyKey => input.entry?.0,
+                Part::Value => input.entry?.1,
+                Part::Payload => input.payload,
+                Part::Field(path) => input.fields?.get(path)?,
             };
             if out.len() + next.len() > MAX_FIELD {
                 return None;
@@ -92,8 +119,8 @@ impl Config for Template {
     }
 }
 
-#[derive(Default)]
-pub(super) struct LabelTemplates(Vec<(String, Template)>);
+#[derive(Default, Clone)]
+pub(super) struct LabelTemplates(BTreeMap<Arc<str>, Template>);
 
 impl Config for LabelTemplates {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
@@ -102,7 +129,7 @@ impl Config for LabelTemplates {
             c.error(errors, "expected at most 16 MQTT labels");
             return None;
         }
-        let mut entries = Vec::new();
+        let mut entries = BTreeMap::new();
         for (key, value) in labels {
             if key.trim().is_empty() || key.len() > MAX_FIELD {
                 c.error(
@@ -114,7 +141,7 @@ impl Config for LabelTemplates {
             let template = Template::parse(&value)
                 .map_err(|why| c.error(errors, why))
                 .ok()?;
-            entries.push((key, template));
+            entries.insert(key.into(), template);
         }
         Some(Self(entries))
     }
@@ -136,36 +163,81 @@ pub(super) fn number(text: &str) -> Option<Value> {
     }
 }
 
-impl Subscription {
-    pub(super) fn validate(&self) -> Result<(), &'static str> {
+pub(super) struct Metric {
+    metric: Template,
+    value: Template,
+    unit: Template,
+    time: Option<json::TimeField>,
+    labels: LabelTemplates,
+    iterate: bool,
+}
+
+impl Metric {
+    pub(super) fn new(
+        entry: MetricConfig,
+        unit: Option<&Template>,
+        time: Option<&json::TimeField>,
+        labels: &LabelTemplates,
+    ) -> Self {
+        let mut merged = labels.clone();
+        merged.0.extend(entry.labels.0);
+        let mut metric = Self {
+            metric: entry.name,
+            value: entry.value,
+            unit: entry.unit.or_else(|| unit.cloned()).unwrap_or_default(),
+            time: entry.time.or_else(|| time.cloned()),
+            labels: merged,
+            iterate: false,
+        };
+        let per_value = metric
+            .parts()
+            .any(|p| matches!(p, Part::Key | Part::LegacyKey | Part::Value));
+        // Java HDB also repeats literal/topic-only JSON mappings for every numeric leaf.
+        let packet = metric
+            .parts()
+            .any(|p| matches!(p, Part::Field(_) | Part::Payload));
+        metric.iterate = per_value || !packet;
+        metric
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        [&self.metric, &self.value, &self.unit]
+            .into_iter()
+            .chain(self.labels.0.values())
+            .flat_map(|t| t.0.iter())
+    }
+
+    pub(super) fn has_legacy_key(&self) -> bool {
+        self.parts().any(|p| matches!(p, Part::LegacyKey))
+    }
+
+    pub(super) fn validate(&self, extract: Extract, topics: &[Filter]) -> Result<(), &'static str> {
+        if self.labels.0.len() > 16 {
+            return Err("expected at most 16 merged MQTT labels");
+        }
         if self.metric.literal().is_some_and(|s| s.trim().is_empty()) {
             return Err("empty MQTT metric");
         }
         if self.value.literal().is_some_and(|s| number(&s).is_none()) {
             return Err("expected a finite MQTT value");
         }
-        let templates = [&self.metric, &self.value, &self.unit]
-            .into_iter()
-            .chain(self.labels.0.iter().map(|(_, t)| t));
-        if self.extract == Extract::Raw
+        if extract == Extract::Raw
             && (self.time.is_some()
-                || templates
-                    .clone()
-                    .flat_map(|t| &t.0)
-                    .any(|p| matches!(p, Part::JsonKey)))
+                || self
+                    .parts()
+                    .any(|p| matches!(p, Part::Key | Part::LegacyKey | Part::Field(_))))
         {
-            return Err("JSON:KEY and time require extract: JSON");
+            return Err("KEY, JSON fields and time require extract: JSON");
         }
-        let required = templates
-            .flat_map(|t| &t.0)
+        let required = self
+            .parts()
             .filter_map(|p| match p {
                 Part::Topic(index) => Some(index + 1),
                 _ => None,
             })
             .max()
             .unwrap_or(0);
-        if self
-            .topics
+        if topics
             .iter()
             .all(|Filter(f)| !f.ends_with('#') && f.split('/').count() < required)
         {
@@ -177,20 +249,18 @@ impl Subscription {
     fn sample(
         &self,
         source: &str,
-        levels: &[&str],
-        field: &str,
-        payload: &str,
+        input: &Input<'_>,
         timestamp: SystemTime,
     ) -> Option<Measurement> {
-        let value = number(&self.value.render(levels, field, payload)?)?;
-        let metric = self.metric.render(levels, field, payload)?;
+        let value = number(&self.value.render(input)?)?;
+        let metric = self.metric.render(input)?;
         if metric.trim().is_empty() {
             return None;
         }
-        let unit = self.unit.render(levels, field, payload)?;
+        let unit = self.unit.render(input)?;
         let mut labels = Labels::new();
         for (key, template) in &self.labels.0 {
-            labels.insert(key.clone(), template.render(levels, field, payload)?);
+            labels.insert(key.to_string(), template.render(input)?);
         }
         Some(Measurement {
             key: MetricKey {
@@ -239,35 +309,49 @@ impl Mqtt {
             .filter(|s| !publish.retain || matches!(s.retained, Retained::Accept))
             .filter(|s| s.topics.iter().any(|Filter(f)| matches(f, &levels)))
             .collect();
-        let json_count = mappings
-            .iter()
-            .filter(|s| s.extract == Extract::Json)
-            .count();
-        let fields = if json_count == 0 {
-            None
-        } else {
+        let json = mappings.iter().filter(|s| s.extract == Extract::Json);
+        let fields = if json.clone().next().is_some() {
             json::Fields::parse(payload)
+        } else {
+            None
         };
-        let mut numbers: Vec<_> = fields.iter().flat_map(json::Fields::numbers).collect();
-        // Bound expansion before cloning keys and labels. RAW siblings are independent.
-        if numbers.len() * json_count + (mappings.len() - json_count) > 512 {
+        let mut input = Input {
+            levels: &levels,
+            payload,
+            fields: fields.as_ref(),
+            entry: None,
+        };
+        let iterations = json.flat_map(|s| &s.metrics).filter(|m| m.iterate).count();
+        let mut numbers = Vec::new();
+        if iterations > 0
+            && let Some(fields) = &fields
+        {
+            numbers.extend(fields.numbers());
+        }
+        // Count each packet-wide metric once. Bound expansion before cloning labels.
+        let direct = mappings.iter().map(|s| s.metrics.len()).sum::<usize>() - iterations;
+        if direct + iterations * numbers.len() > 512 {
             numbers.clear();
         }
         let mut measurements = Vec::new();
-        for mapping in mappings {
-            match mapping.extract {
-                Extract::Raw => {
-                    measurements.extend(mapping.sample(source, &levels, "", payload, timestamp))
-                }
-                Extract::Json => {
-                    let time = mapping
-                        .time
-                        .as_ref()
-                        .and_then(|selector| fields.as_ref()?.timestamp(selector))
-                        .unwrap_or(timestamp);
-                    measurements.extend(numbers.iter().filter_map(|&(key, value)| {
-                        mapping.sample(source, &levels, key, value, time)
-                    }));
+        for subscription in mappings {
+            if subscription.extract == Extract::Json && fields.is_none() {
+                continue;
+            }
+            for metric in &subscription.metrics {
+                let time = metric
+                    .time
+                    .as_ref()
+                    .and_then(|selector| fields.as_ref()?.timestamp(selector))
+                    .unwrap_or(timestamp);
+                if subscription.extract == Extract::Json && metric.iterate {
+                    for entry in &numbers {
+                        input.entry = Some(*entry);
+                        measurements.extend(metric.sample(source, &input, time));
+                    }
+                } else {
+                    input.entry = (subscription.extract == Extract::Raw).then_some(("", payload));
+                    measurements.extend(metric.sample(source, &input, time));
                 }
             }
         }
