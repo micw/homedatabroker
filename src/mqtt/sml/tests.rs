@@ -132,6 +132,32 @@ fn fanout_limit_keeps_direct_siblings_and_never_partially_expands() {
 }
 
 #[test]
+fn negative_scalers_preserve_integral_measurements_without_changing_label_text() {
+    use crate::measurement::Value;
+    use rumqttc::{Publish, QoS};
+    let wire = frame(&messages(&[
+        ListEntry::unsigned(Obis::ENERGY_IMPORT, Unit::WH, -1, 90_071_992_547_409_930),
+        ListEntry::number(Obis::POWER, Unit::W, -2, -900_719_925_474_099_300),
+        POWER,
+    ]));
+    let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
+    for (extract, data) in [("SML", wire), ("SML_HEX", hex.into_bytes())] {
+        let c = super::super::tests::config(&format!(
+            "- topics: [meter]\n  extract: {extract}\n  metric: $(SML:NAME)\n  labels: {{text: '$(VALUE)'}}"
+        ));
+        let entries = c
+            .acquisition("s", &Publish::new("meter", QoS::AtMostOnce, data))
+            .unwrap()
+            .measurements;
+        assert_eq!(entries[0].value, Value::Integer(9_007_199_254_740_993));
+        assert_eq!(entries[0].key.labels["text"], "9007199254740993.0");
+        assert_eq!(entries[1].value, Value::Integer(-9_007_199_254_740_993));
+        assert_eq!(entries[1].key.labels["text"], "-9007199254740993.00");
+        assert_eq!(entries[2].value, Value::Float(-12.3));
+    }
+}
+
+#[test]
 fn integer_scaling_never_wraps_or_rounds_an_overflow() {
     let wire = frame(&messages(&[
         ListEntry::unsigned(Obis::ENERGY_IMPORT, Unit::WH, 1, u64::MAX),

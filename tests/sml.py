@@ -35,7 +35,7 @@ def readings(power):
     return message(1, 0x701, (
         b'\x77\x01\x0bfake-meter\x01\x01\x73'
         + entry((1, 0, 16, 7, 0, 255), 27, -1, pack('>Bi', 0x55, power))
-        + entry((1, 0, 1, 8, 0, 255), 30, 0, pack('>BQ', 0x69, 9007199254740993))
+        + entry((1, 0, 1, 8, 0, 255), 30, -1, pack('>BQ', 0x69, 90071992547409930))
         + entry((1, 0, 200, 7, 3, 255), 35, 0, b'\x62\x2a')
         + b'\x01\x01'
     ))

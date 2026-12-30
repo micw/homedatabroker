@@ -66,7 +66,7 @@ Build with `cargo build --locked` first. The following additional tests run on l
 python3 tests/solar.py
 python3 -B tests/sml.py
 python3 tests/tls.py --mqtt
-python3 tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
+python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored
 ```
 

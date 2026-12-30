@@ -353,7 +353,19 @@ impl Metric {
         input: &Input<'_>,
         timestamp: SystemTime,
     ) -> Option<Measurement> {
-        let value = number(&self.value.render(input)?)?;
+        let rendered = self.value.render(input)?;
+        // SML's decimal exponent can leave an integral counter with trailing
+        // fractional zeros. Keep the original text for labels, not f64 rounding.
+        let numeric = match rendered.trim().split_once('.') {
+            Some((whole, fraction))
+                if input.reading.is_some_and(|r| r.value == rendered.trim())
+                    && fraction.bytes().all(|b| b == b'0') =>
+            {
+                whole
+            }
+            _ => &rendered,
+        };
+        let value = number(numeric)?;
         let metric = self.metric.render(input)?;
         if metric.trim().is_empty() {
             return None;
