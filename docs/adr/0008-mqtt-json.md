@@ -2,6 +2,8 @@
 
 Extended by the owner-approved single/list mapping model. Extend [the MQTT input](0006-mqtt.md), not the router or the HTTP worker. No parallel decoder configuration dialect, JSONPath engine or deployment change.
 
+[ADR 0010](0010-decimal-values.md) now defines numeric eligibility, including bounded decimals outside the binary64 range.
+
 ## Mapping
 
 HomeDataBroker is the configuration contract, not mqtt2openmetrics. Normalize either `metric` with optional `value` or a nonempty `metrics` list of `name` and optional `value` at bind time. Reject combining the forms or a subscription `value` alongside the list. Each entry defaults to `$(VALUE)`. Inherit subscription `unit`, `time` and `labels`; a metric can replace the first two and override/add labels by key. Limit the result to 16 labels per metric and 256 mappings per source, independent of the 32-subscription/64-filter limits. No `tags` alias, mode flag or general expression language.

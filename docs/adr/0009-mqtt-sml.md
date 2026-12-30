@@ -1,5 +1,7 @@
 # 0009 — Decode SML meter readings inside the MQTT source
 
+[ADR 0010](0010-decimal-values.md) supersedes the original scaled-result limits below. The wire coefficient remains limited to 64 bits.
+
 Owner-approved extension of [MQTT ingestion](0006-mqtt.md) and [mapping](0008-mqtt-json.md). No serial reader, device access or change to the routing/HTTP contract.
 
 Use `sml-kit` exactly 0.1.2, no default features (MIT OR Apache-2.0, pure Rust, no runtime dependencies). Keep the parser behind a small adapter. `sml-rs` also passed the active Java frame tests but needs more quantity conversion code. Do not copy the Java tokenizer or bring in a C library. Re-run the compatibility checks before changing this young dependency.

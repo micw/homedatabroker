@@ -21,6 +21,12 @@ cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1
 - Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
 - No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
 
+### Numeric values and delivery limits
+
+The broker uses [one decimal type](docs/adr/0010-decimal-values.md). RAW and JSON numbers are parsed directly, including scientific notation. SML uses the integer coefficient and decimal exponent. Console and HTTP preserve fractional trailing zeros: `-1.2300e-2` becomes `-0.012300`. Do not depend on the old integer/float distinction when consuming text. Previously out-of-range integers may now participate in JSON iteration.
+
+Input tokens are limited to 256 bytes and the absolute effective scale to 1024. Queues budget an extra 256 bytes per live sample for the decimal coefficient; the same byte limit may admit fewer samples. HTTP skips a value if conversion to binary64 overflows or rounds a nonzero number to zero. It sends the original decimal otherwise, even above 2⁵³. The database may still round it. Invalid samples count toward `invalid_samples` and trigger at most one warning per HTTP output every 30 seconds. Other samples and the console are independent.
+
 ### Socket meters: JSON and device time
 
 The [socket fixture](tests/fixtures/sockets.yaml) maps `steckdose/+/SENSOR` using one `extract: JSON` subscription. For `steckdose/01/SENSOR` with `{"Time":"2024-01-01T01:00:00+01:00","ENERGY":{"Total":12.5,"Power":42,"Voltage":231}}`, all three observations share Unix second `1704067200` and labels `meter="01",type="steckdose"`. The fixture reads only the three configured values. Other fields do not produce additional observations.

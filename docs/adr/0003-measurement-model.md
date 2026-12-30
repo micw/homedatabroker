@@ -2,6 +2,8 @@
 
 The owner approved this model for the first broker core. The first operational target is solar MQTT data: two inverters may publish `power` on the same channel without being the same series. Keep the [configuration contract](0001-migration.md); the terms below describe internal data, not a new YAML syntax.
 
+[ADR 0010](0010-decimal-values.md) supersedes the original numeric variants and standard-library-only constraint below; series identity and availability are unchanged.
+
 ## Decision
 
 - `MetricKey` is `(SourceId, MetricName, Labels)`. Source and name are distinct string types, never a concatenated key. Keep dots and spelling verbatim. `Labels` is a `BTreeMap<String, String>`: label names are unique, insertion order does not affect equality or hashing, and `01` is distinct from `1`. An unlabeled series has an empty map. A future decoder must detect duplicate label declarations before constructing a map; a map alone cannot report overwritten values.
