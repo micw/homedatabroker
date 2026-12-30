@@ -89,13 +89,14 @@ class Publish(unittest.TestCase):
         return stream.read(size)
 
     def test_recovery(self):
-        loop = self.loop = solar.Solar()
-        self.addCleanup(loop.doCleanups)
-        loop.setUp()
+        # Reserve the sink first so it cannot reuse a released probe or input port.
         self.listener = socket.socket()
         self.addCleanup(self.listener.close)
         self.listener.bind((solar.HOST, 0))
         self.listener.settimeout(15)
+        loop = self.loop = solar.Solar()
+        self.addCleanup(loop.doCleanups)
+        loop.setUp()
         loop.yaml.write_text(config(loop.port, self.listener.getsockname()[1]))
         loop.mosquitto()
         loop.app_log = loop.root / 'app.log'

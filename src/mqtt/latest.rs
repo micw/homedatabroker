@@ -221,6 +221,7 @@ impl Drop for Receiver {
         self.wake.close();
         let mut state = self.stats.lock();
         state.counts.mqtt_connected = false;
+        state.expire(Instant::now());
         let unsent = state.slots.iter_mut().filter_map(Option::take).count();
         state.counts.unsent_samples = state.counts.unsent_samples.saturating_add(unsent as u64);
     }
@@ -402,6 +403,21 @@ mod tests {
         other.complete();
         assert!(rx.take().is_none());
         assert_eq!(stats.telemetry().0.superseded_samples, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closure_between_expiry_sweeps_only_counts_fresh_work_as_unsent() {
+        let (tx, rx, stats) = channel(["old".into(), "fresh".into()], TTL);
+        tx.try_send(batch(&[("old", "1")])).unwrap();
+        advance(TTL).await;
+        tx.try_send(batch(&[("fresh", "2")])).unwrap();
+        drop(tx);
+        drop(rx);
+        let s = stats.telemetry().0;
+        assert_eq!(
+            (s.expired_samples, s.unsent_samples, s.pending_bytes),
+            (1, 1, 0)
+        );
     }
 
     #[tokio::test(start_paused = true)]

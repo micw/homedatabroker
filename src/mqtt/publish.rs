@@ -181,9 +181,23 @@ async fn online(
     worker: &Worker,
     rx: &mut latest::Receiver,
 ) {
-    let mut deadline = Instant::now() + Duration::from_secs(20);
+    // A mailbox wake must not cancel an in-progress keepalive write. Reuse
+    // this pinned driver until we discard the entire session, never just poll().
+    let driver = async {
+        while let Ok(event) = time::timeout(Duration::from_secs(20), connection.poll()).await {
+            if !alive(event) {
+                break;
+            }
+            worker.checkpoint();
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::pin!(driver);
     loop {
         worker.checkpoint();
+        // Check producer closure before taking so a last concurrent admission
+        // cannot be missed between an empty scan and the shutdown decision.
+        let closed = rx.is_closed();
         if let Some(mut item) = rx.take() {
             let options = PublishOptions::new(QoS::AtMostOnce);
             let Ok(ticket) = client.try_publish_tracked(
@@ -197,30 +211,22 @@ async fn online(
             let done = ticket.wait_async();
             tokio::pin!(done);
             let until = item.deadline.min(Instant::now() + Duration::from_secs(5));
-            loop {
-                tokio::select! {
-                    biased;
-                    result=&mut done=> {
-                        if !matches!(result,Ok(PublishResult::Qos0Flushed)){return;}
-                        item.complete();
-                        break;
-                    }
-                    _=time::sleep_until(until)=>return,
-                    event=connection.poll()=>if !alive(event){return;},
+            tokio::select! {
+                biased;
+                result = &mut done => {
+                    if !matches!(result, Ok(PublishResult::Qos0Flushed)) { return; }
+                    item.complete();
                 }
+                _ = time::sleep_until(until) => return,
+                _ = &mut driver => return,
             }
-            deadline = Instant::now() + Duration::from_secs(20);
             tokio::task::yield_now().await;
-        } else if rx.is_closed() {
+        } else if closed {
             return;
         } else {
             tokio::select! {
-                _=time::sleep_until(deadline)=>return,
-                _=rx.changed()=>{},
-                event=connection.poll()=>{
-                    if !alive(event){return;}
-                    deadline=Instant::now()+Duration::from_secs(20);
-                }
+                _ = &mut driver => return,
+                _ = rx.changed() => {}
             }
         }
     }
