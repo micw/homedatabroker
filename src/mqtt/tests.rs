@@ -140,6 +140,28 @@ pub(super) fn config(mappings: &str) -> Mqtt {
 }
 
 #[test]
+fn only_matched_payload_errors_count_once_per_packet() {
+    let c = config(
+        "- topics: ['a/#']\n  metrics: [{name: x}, {name: y, value: '$(PAYLOAD)'}]\n- topics: [b]\n  retained: accept\n  metric: z",
+    );
+    let stats = crate::runtime::metrics::Source::default();
+    for topic in [
+        "a/ignored".to_owned(),
+        format!("a/{}", "x".repeat(MAX_TOPIC)),
+    ] {
+        let mut p = Publish::new(topic, QoS::AtMostOnce, "bad");
+        p.retain = true;
+        assert!(c.observed_acquisition("s", &p, &stats).is_none());
+    }
+    assert_eq!(stats.decode_errors(), 0);
+    for length in [MAX_FIELD, MAX_FIELD + 1] {
+        let p = Publish::new("a/live", QoS::AtMostOnce, "x".repeat(length));
+        assert!(c.observed_acquisition("s", &p, &stats).is_none());
+    }
+    assert_eq!(stats.decode_errors(), 2);
+}
+
+#[test]
 fn reject_invalid_fields_at_their_yaml_paths() {
     let errors = decode("mqttHost: mqtt\nmqttPort: 0\nsubscribe:\n- topics: ['a/#/b', 'prefix+', '']\n  metric: $(TOPIC:0)\n  unit: $(TOPIC:x)\n  extract: UNKNOWN\n  qos: 3\n  retained: true\n  labels: {id: 1, id: 2}").err().unwrap();
     for suffix in [

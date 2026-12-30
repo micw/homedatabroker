@@ -59,6 +59,11 @@ impl Source {
     }
 
     #[cfg(test)]
+    pub(crate) fn decode_errors(&self) -> u64 {
+        self.counts().decode
+    }
+
+    #[cfg(test)]
     pub(crate) fn connected(&self) -> bool {
         self.counts().connected
     }

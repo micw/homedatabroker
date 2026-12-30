@@ -108,6 +108,10 @@ impl Template {
     }
 
     fn render(&self, input: &Input<'_>) -> Option<String> {
+        self.render_checked(input, &mut false)
+    }
+
+    fn render_checked(&self, input: &Input<'_>, overflow: &mut bool) -> Option<String> {
         let mut out = String::new();
         for part in self.0.iter() {
             let decimal;
@@ -131,6 +135,7 @@ impl Template {
                 Part::Field(path) => input.fields?.get(path)?,
             };
             if out.len() + next.len() > MAX_FIELD {
+                *overflow = true;
                 return None;
             }
             out.push_str(next);
@@ -351,7 +356,7 @@ impl Metric {
             Some(r) if self.value.is_bare_value() => r.value.clone(),
             _ => self
                 .value
-                .render(input)?
+                .render_checked(input, decode_error)?
                 .parse()
                 .inspect_err(|_| *decode_error = true)
                 .ok()?,
@@ -410,13 +415,11 @@ impl Mqtt {
     ) -> Option<MeasurementBatch> {
         let received_at = Instant::now();
         let timestamp = SystemTime::now();
+        // Envelope limits precede subscription matching, not payload decoding.
         if publish.topic.len() > MAX_TOPIC || publish.payload.len() > super::MAX_PACKET {
-            stats.packet(true, false);
             return None;
         }
-        let topic = std::str::from_utf8(&publish.topic)
-            .inspect_err(|_| stats.packet(true, false))
-            .ok()?;
+        let topic = std::str::from_utf8(&publish.topic).ok()?;
         let levels: Vec<_> = topic.split('/').collect();
         let mappings: Vec<_> = self
             .subscribe

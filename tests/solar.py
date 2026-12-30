@@ -397,6 +397,8 @@ class Solar(unittest.TestCase):
             stamp = int(self.server.posts[MIRROR][index][2].split()[2])
             self.assertTrue(start <= stamp <= end, (case, stamp))
             expected.append(body(stamp, total="Total" in packet["ENERGY"]))
+        # One malformed document; a missing field is not a decode failure.
+        self.assertEqual(self.scrape()['hdb_source_errors_total{source="0",reason="decode"}'], 1)
         self.app.terminate()
         self.assertEqual(self.app.wait(timeout=3), 0)
         self.assertEqual(self.counts(), {PRIMARY: 0, MIRROR: 5})
@@ -440,6 +442,10 @@ class Solar(unittest.TestCase):
         sessions = 'hdb_source_errors_total{source="0",reason="session"}'
         online = self.scrape()
         self.assertEqual(online[connected], 1)
+        # 1e999 is a valid decimal rejected only by HTTP. Five other RAW
+        # publications fail decoding. The ignored retained packet is neither.
+        self.assertEqual(online['hdb_source_errors_total{source="0",reason="decode"}'], 5)
+        self.assertEqual(online['hdb_source_measurements_total{source="0"}'], 7)
         self.publisher.disconnect()
         broker.terminate()
         broker.wait(timeout=3)
