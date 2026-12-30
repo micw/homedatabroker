@@ -220,6 +220,12 @@ class Solar(unittest.TestCase):
         self.assertEqual(log.count('ERROR queue drop'), 1)
 
     def test_sockets(self):
+        self.check_sockets(auto=False)
+
+    def test_sockets_auto(self):
+        self.check_sockets(auto=True)
+
+    def check_sockets(self, *, auto):
         import json
         from datetime import datetime
         import yaml
@@ -227,6 +233,15 @@ class Solar(unittest.TestCase):
         cfg = yaml.safe_load(Path("tests/fixtures/sockets.yaml").read_text())
         source, = cfg["sources"]
         output, = cfg["outputs"]
+        if auto:
+            subscription, = source["subscribe"]
+            del subscription["metrics"]
+            subscription["metric"] = "$(JSON:KEY)"
+            output["metrics"] = [
+                {"source": "sockets.ENERGY.Total", "name": "totalEnergy"},
+                {"source": "sockets.ENERGY.Power", "name": "power"},
+                {"source": "sockets.ENERGY.Voltage", "name": "voltage"},
+            ]
         source.update(mqttHost=HOST, mqttPort=self.port)
         output.update(url=f"http://{HOST}:{self.server.server_port}{MIRROR}", batch={"maxSamples": 1})
         self.yaml.write_text(yaml.safe_dump(cfg, sort_keys=False))
@@ -248,7 +263,7 @@ class Solar(unittest.TestCase):
                 lines += f"totalEnergy{labels} 12.5 {stamp}\n"
             return (lines + f"voltage{labels} 231 {stamp}\n").encode()
 
-        energy = {"Total": 12.5, "Power": 42, "Voltage": 231}
+        energy = {"Total": 12.5, "Power": 42, "Voltage": 231, "Current": 0.18}
         expected = []
         for device, offset in [("2024-01-15T12:00:00", "+01:00"),
                                ("2024-07-15T12:00:00", "+02:00"),

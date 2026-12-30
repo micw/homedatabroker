@@ -6,19 +6,25 @@ sources:
       - topics: [steckdose/+/SENSOR]
         qos: 1
         extract: JSON
-        metric: $(JSON:KEY)
         time: $(JSON:Time)
         labels:
           type: steckdose
           meter: $(TOPIC:2)
+        metrics:
+          - name: plug.power
+            value: $(JSON:ENERGY.Power)
+          - name: plug.totalEnergy
+            value: $(JSON:ENERGY.Total)
+          - name: plug.voltage
+            value: $(JSON:ENERGY.Voltage)
 outputs:
   - id: vm
     type: openmetrics
     url: https://vm.test.invalid/api/v1/import/prometheus
     metrics:
-      - source: sockets.ENERGY.Total
+      - source: sockets.plug.totalEnergy
         name: totalEnergy
-      - source: sockets.ENERGY.Power
+      - source: sockets.plug.power
         name: power
-      - source: sockets.ENERGY.Voltage
+      - source: sockets.plug.voltage
         name: voltage

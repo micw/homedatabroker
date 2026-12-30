@@ -98,27 +98,33 @@ def solar(directory, broker, vm):
     mqtt = port()
     topics = [f'solar/+/{"0" if name in ("frequency", "temperature") else "+"}/{name}'
               for name in NAMES]
-    routes = [{'source': 'solar.' + name} for name in NAMES]
-    for key, name in [('Total', 'totalEnergy'), ('Power', 'power'), ('Voltage', 'voltage')]:
-        routes.append({'source': 'solar.plug.ENERGY.' + key, 'name': name})
+    routes = [{'source': 'mqtt.solar.' + name, 'name': name} for name in NAMES]
+    for name in ('totalEnergy', 'power', 'voltage'):
+        routes.append({'source': 'mqtt.plug.' + name, 'name': name})
     config = directory / 'solar.yaml'
     config.write_text(f'''sources:
-  - id: solar
+  - id: mqtt
     type: mqtt
     mqttHost: {HOST}
     mqttPort: {mqtt}
     subscribe:
       - topics: {json.dumps(topics)}
-        metric: $(TOPIC:4)
+        metric: solar.$(TOPIC:4)
         labels:
           type: solar
           meter: $(TOPIC:2)
           channel: $(TOPIC:3)
       - topics: [steckdose/+/SENSOR]
         extract: JSON
-        metric: plug.$(JSON:KEY)
         time: $(JSON:Time)
         labels: {{type: steckdose, meter: $(TOPIC:2)}}
+        metrics:
+          - name: plug.power
+            value: $(JSON:ENERGY.Power)
+          - name: plug.totalEnergy
+            value: $(JSON:ENERGY.Total)
+          - name: plug.voltage
+            value: $(JSON:ENERGY.Voltage)
 outputs:
   - id: vm
     type: openmetrics
