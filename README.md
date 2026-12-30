@@ -16,7 +16,7 @@ cargo run --locked -- validate --config tests/fixtures/solar.yaml
 cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1:8080
 ```
 
-- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 subscriptions, 256 metric mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. JSON and SML extraction are described below. MQTT publishing is not yet supported.
+- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 subscriptions, 256 metric mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. JSON and SML extraction are described below. [MQTT publishing](#mqtt-output) uses a separate session.
 - [HTTP push](docs/adr/0007-http-output.md): `type: openmetrics`, Prometheus text import, Unix seconds. Basic auth when both credentials are nonblank. Plain HTTP exposes credentials; prefer HTTPS. Rustls checks system roots. No redirects. Enter an absolute URL with an already encoded path/query and no userinfo, fragment or dot segments.
 - Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
 - No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
@@ -34,11 +34,12 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | `hdb_source_connected` | MQTT only: 1 after the current session's complete successful SUBACK, otherwise 0. |
 | `hdb_source_reconnects_total` | MQTT attempts after the first. |
 | `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
+| `hdb_output_connected` | MQTT outputs only: 1 after CONNACK until a session failure or shutdown. |
 | `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
 | `hdb_output_dropped_batches_total` | Deliveries refused at queue admission (capacity or size). |
 | `hdb_output_requests_total`, `hdb_output_retries_total` | HTTP attempts and the subset that are retries. |
-| `hdb_output_measurements_total` | Final `result`: `accepted`, `dropped` before admission, `invalid`, `oversize` after encoding, `rejected`, `unsent` or `unknown`. A successful POST is not proof of storage. |
+| `hdb_output_measurements_total` | Final `result`: `accepted`, `dropped` before admission, `invalid`, `oversize` after encoding, `rejected`, `unsent` or `unknown`. MQTT also reports `superseded` and `expired`; `accepted` means a local QoS 0 flush. A successful POST is not proof of storage. |
 
 ### Numeric values and delivery limits
 
@@ -99,6 +100,23 @@ Each reference selects exactly one **unlabeled** `source.metric` before output m
 
 By default, missing or expired inputs contribute nothing and an entirely missing set produces `0`. With `requireAllInputs: true`, any missing input makes the result unavailable. This immediately replaces its previous value for downstream sums; neither HTTP nor console receives a fake zero. A sum not due retains its previous state. Due dependencies are calculated first, regardless of YAML order, without waiting for physical sources scheduled at the same time. Results use the calculation timestamp. Cycles and duplicate result IDs within a source are rejected. Limits: 256 sums, 256 terms per sum and 4096 references per plan. See [ADR 0013](docs/adr/0013-scheduled-sums.md).
 
+## MQTT output
+
+```yaml
+outputs:
+  - id: state
+    type: mqtt
+    mqttHost: broker.example.invalid
+    mqttTls: true
+    maxAge: 30s
+    metrics:
+      - {source: combined.power, topic: energy/total/power}
+```
+
+Use the input's `mqttPort`, `mqttUsername` and `mqttPassword` conventions. Each output opens its own clean MQTT 3.1.1 session. Match `source.metric` exactly and send the plain decimal payload (no newline, unit, timestamp or labels) with QoS 0 and retain false. Labels do not distinguish targets. Use a unique literal topic (1–1024 bytes) per mapping. `run` rejects matching input filters on the same host and port; also check broker aliases, bridges and other writers yourself.
+
+Unlike historical HTTP delivery, only the newest pending value per topic is kept, plus one attempted publish per output. `maxAge` defaults to 30s (integer ms/s/m, 1ms to 1440m). A pending value expires at that age since monotonic acquisition, not device time. An unavailable aggregate clears its pending value. Neither expiry nor invalidation sends a placeholder or clears existing retained broker state. Once a send starts it cannot be recalled. No replay of uncertain writes or guarantee of subscriber receipt. See [ADR 0014](docs/adr/0014-mqtt-output.md).
+
 ## Local acceptance tests
 
 Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
@@ -108,6 +126,7 @@ python3 tests/solar.py
 python3 -B tests/sml.py
 python3 -B tests/modbus.py
 python3 -B tests/aggregation.py
+python3 -B tests/publish.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored
@@ -131,7 +150,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console`, `openmetrics` and `mqtt` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 
