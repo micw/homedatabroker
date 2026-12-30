@@ -5,6 +5,7 @@
 !src/*.rs
 !src/http/*.rs
 !src/mqtt/*.rs
+!src/modbus/*.rs
 !src/runtime/*.rs
 !crates/config/Cargo.toml
 !crates/config/src/**/*.rs

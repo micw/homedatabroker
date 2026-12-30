@@ -9,7 +9,9 @@ hdb-config = { path = "crates/config" }
 # System timezone and historical offsets for human-readable console timestamps.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # Only the application orchestrates async work; config and routing stay synchronous.
-tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time", "signal", "net", "io-util"] }
+# ADR 0012: one pure Rust FC04 codec for both Modbus IP transports.
+rmodbus = "=0.13.0"
 # Minimal HTTP/1 probe server. The exporter uses this same Hyper stack.
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

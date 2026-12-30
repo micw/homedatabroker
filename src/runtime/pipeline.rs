@@ -102,15 +102,20 @@ pub async fn run_with_probes(
     let mut telemetry = metrics::Metrics::default();
     let mut generators = Vec::new();
     let mut brokers = Vec::new();
+    let mut groups = crate::modbus::Groups::default();
     for crate::Component { id, config } in plan.sources {
         match config {
             crate::Source::Dummy(config) => generators.push((
                 Generator::new(crate::Component { id, config })?,
-                telemetry.source(false),
+                telemetry.source(metrics::Kind::Dummy),
             )),
-            crate::Source::Mqtt(config) => {
-                brokers.push((crate::Component { id, config }, telemetry.source(true)))
+            crate::Source::Modbus(config) => {
+                groups.add(id, config, telemetry.source(metrics::Kind::Modbus))
             }
+            crate::Source::Mqtt(config) => brokers.push((
+                crate::Component { id, config },
+                telemetry.source(metrics::Kind::Mqtt),
+            )),
         }
     }
     let listener = match address {
@@ -173,7 +178,12 @@ pub async fn run_with_probes(
             })
         });
     }
-    drop(outputs); // Only sources may keep the queues open during shutdown.
+    // Each successful register read emits one measurement. The preflight
+    // limit on total rules therefore also bounds this acquisition's fan-out.
+    groups.start(&mut tasks, move |batch| {
+        dispatch(&outputs, router.route(&batch))
+    });
+    // Only source tasks retain senders during shutdown.
     let result = if let Some(listener) = listener {
         let health = tasks.health();
         supervise(

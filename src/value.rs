@@ -67,6 +67,12 @@ impl Value {
         Self(BigDecimal::new(mantissa.into(), -i64::from(exponent)))
     }
 
+    /// Configured decimal powers can exceed the SML wire exponent range.
+    pub(crate) fn scaled_register(mantissa: i64, exponent: i16) -> Option<Self> {
+        let scale = -i64::from(exponent);
+        (scale.unsigned_abs() <= MAX_SCALE).then(|| Self(BigDecimal::new(mantissa.into(), scale)))
+    }
+
     /// Format at the original width, never via a widened binary approximation.
     pub fn from_f32(value: f32) -> Result<Self, &'static str> {
         format!("{value:e}").parse()

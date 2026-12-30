@@ -11,6 +11,7 @@ struct Counts {
     measurements: u64,
     connected: bool,
     sessions_failed: u64,
+    polls_failed: u64,
     reconnects: u64,
     decode: u64,
     expansion: u64,
@@ -46,6 +47,11 @@ impl Source {
         c.reconnects = c.reconnects.saturating_add(1);
     }
 
+    pub(crate) fn poll_failed(&self) {
+        let mut c = self.counts();
+        c.polls_failed = c.polls_failed.saturating_add(1);
+    }
+
     pub(crate) fn session_failed(&self) {
         let mut c = self.counts();
         c.sessions_failed = c.sessions_failed.saturating_add(1);
@@ -69,16 +75,23 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Dummy,
+    Mqtt,
+    Modbus,
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
-    sources: Vec<(bool, Source)>,
+    sources: Vec<(Kind, Source)>,
     outputs: Vec<(bool, queue::Stats)>,
 }
 
 impl Metrics {
-    pub(super) fn source(&mut self, mqtt: bool) -> Source {
+    pub(super) fn source(&mut self, kind: Kind) -> Source {
         let counters = Source::default();
-        self.sources.push((mqtt, counters.clone()));
+        self.sources.push((kind, counters.clone()));
         counters
     }
 
@@ -90,7 +103,7 @@ impl Metrics {
         let sources: Vec<_> = self
             .sources
             .iter()
-            .map(|(mqtt, s)| (*mqtt, *s.counts()))
+            .map(|(kind, s)| (*kind, *s.counts()))
             .collect();
         let outputs: Vec<_> = self
             .outputs
@@ -117,8 +130,8 @@ impl Metrics {
             "gauge",
             "MQTT session with all subscriptions acknowledged.",
         );
-        for (i, (mqtt, c)) in sources.iter().enumerate() {
-            if *mqtt {
+        for (i, (kind, c)) in sources.iter().enumerate() {
+            if *kind == Kind::Mqtt {
                 let _ = writeln!(
                     text,
                     "hdb_source_connected{{source=\"{i}\"}} {}",
@@ -132,8 +145,8 @@ impl Metrics {
             "counter",
             "MQTT connection attempts after the first.",
         );
-        for (i, (mqtt, c)) in sources.iter().enumerate() {
-            if *mqtt {
+        for (i, (kind, c)) in sources.iter().enumerate() {
+            if *kind == Kind::Mqtt {
                 let _ = writeln!(
                     text,
                     "hdb_source_reconnects_total{{source=\"{i}\"}} {}",
@@ -145,10 +158,17 @@ impl Metrics {
             &mut text,
             "hdb_source_errors_total",
             "counter",
-            "Failed MQTT sessions or affected publications per reason.",
+            "Failed Modbus polls, MQTT sessions or affected publications per reason.",
         );
-        for (i, (mqtt, c)) in sources.iter().enumerate() {
-            if !mqtt {
+        for (i, (kind, c)) in sources.iter().enumerate() {
+            if *kind == Kind::Modbus {
+                let _ = writeln!(
+                    text,
+                    "hdb_source_errors_total{{source=\"{i}\",reason=\"poll\"}} {}",
+                    c.polls_failed
+                );
+            }
+            if *kind != Kind::Mqtt {
                 continue;
             }
             for (reason, n) in [
@@ -252,8 +272,8 @@ impl Metrics {
 #[test]
 fn mixed_plan_indices_and_categories_are_stable_across_scrapes() {
     let mut metrics = Metrics::default();
-    let dummy = metrics.source(false);
-    let mqtt = metrics.source(true);
+    let dummy = metrics.source(Kind::Dummy);
+    let mqtt = metrics.source(Kind::Mqtt);
     dummy.measurements(3);
     mqtt.measurements(2);
     mqtt.packet(true, true);

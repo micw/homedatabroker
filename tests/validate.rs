@@ -210,6 +210,45 @@ fn disabled_entries_still_need_scalar_headers_and_strict_activation() {
 }
 
 #[test]
+fn modbus_checks_address_span_and_fields_without_connecting() {
+    let source = "sources:\n- type: modbus-tcp\n  id: grid\n  connection: {host: example.invalid, port: 502}\n  unitId: 255\n  cron: '14/15 * * * * *'\n  metrics:\n    - {id: energy, type: input, format: uint32, register: 65534, scale: -1024}";
+    for kind in ["modbus-tcp", "modbus-udp"] {
+        validate(&source.replace("modbus-tcp", kind), &[], 0);
+    }
+    let errors = validate(
+        &source
+            .replace("65534", "65535")
+            .replace("input", "holding")
+            .replace("-1024", "1025")
+            .replace("255", "256")
+            .replace("502", "0")
+            .replace("14/15", "60/15"),
+        &[],
+        1,
+    );
+    for field in [
+        "connection.port",
+        "unitId",
+        "cron",
+        "metrics[0].register",
+        "metrics[0].type",
+        "metrics[0].scale",
+    ] {
+        assert!(errors.contains(&format!("sources[0].{field}:")), "{errors}");
+    }
+    for (before, after) in [
+        ("uint32", "float32"),
+        ("65534", "-1"),
+        ("502", "65536"),
+        ("example.invalid", "secret-token invalid"),
+        ("255", "-1"),
+        ("-1024", "-1025"),
+    ] {
+        validate(&source.replace(before, after), &[], 1);
+    }
+}
+
+#[test]
 fn rejects_invalid_structure_and_present_but_empty_values() {
     for yaml in [
         "[]",

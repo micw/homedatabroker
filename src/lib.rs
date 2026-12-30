@@ -2,6 +2,7 @@
 
 pub mod http;
 pub mod measurement;
+pub mod modbus;
 pub mod mqtt;
 pub mod routing;
 pub mod runtime;
@@ -70,6 +71,7 @@ pub enum Output {
 pub enum Source {
     Dummy(Dummy),
     Mqtt(mqtt::Mqtt),
+    Modbus(modbus::Modbus),
 }
 
 pub struct Component<T> {
@@ -248,6 +250,16 @@ impl Loader {
                     self.plan.sources.push(Component {
                         id,
                         config: Source::Dummy(config),
+                    });
+                }
+            }
+            ("sources", Some(transport @ ("modbus-tcp" | "modbus-udp"))) => {
+                if let (Some(id), Some(config)) =
+                    (id, modbus::Modbus::decode(transport, fields, errors))
+                {
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Modbus(config),
                     });
                 }
             }
