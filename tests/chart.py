@@ -1,5 +1,6 @@
 """Offline Helm acceptance: python3 tests/chart.py (requires Helm and PyYAML)."""
 
+import base64
 import subprocess
 import unittest
 from pathlib import Path
@@ -46,16 +47,17 @@ class Chart(unittest.TestCase):
         self.assertEqual(mount["subPath"], "config.yaml")
         self.assertIs(mount["readOnly"], True)
         volume, = [v for v in pod["volumes"] if v["name"] == mount["name"]]
-        maps = [d for d in docs if d["kind"] == "ConfigMap"]
-        self.assertNotIn("Secret", [d["kind"] for d in docs])
+        self.assertNotIn("ConfigMap", [d["kind"] for d in docs])
+        secrets = [d for d in docs if d["kind"] == "Secret"]
+        source = volume["secret"]
         if "config" in values:
-            config, = maps
-            self.assertEqual(yaml.safe_load(config["data"]["config.yaml"]), values["config"])
-            source = volume["configMap"]
-            self.assertEqual(source["name"], config["metadata"]["name"])
+            config, = secrets
+            self.assertEqual(config["type"], "Opaque")
+            document = base64.b64decode(config["data"]["config.yaml"], validate=True)
+            self.assertEqual(yaml.safe_load(document), values["config"])
+            self.assertEqual(source["secretName"], config["metadata"]["name"])
         else:
-            self.assertEqual(maps, [])
-            source = volume["secret"]
+            self.assertEqual(secrets, [])
             self.assertEqual(source["secretName"], values["existingSecret"])
         if "items" in source:
             self.assertIn({"key": "config.yaml", "path": "config.yaml"}, source["items"])
@@ -66,13 +68,21 @@ class Chart(unittest.TestCase):
         shadow = {**SOLAR, "sources": [{**SOLAR["sources"][0], "mqttHost": "other.invalid"}]}
         second, _, other = self.render("shadow", config=shadow)
         self.assertNotEqual(first["metadata"]["name"], second["metadata"]["name"])
-        self.assertNotEqual(config["name"], other["name"])
+        self.assertNotEqual(config["secretName"], other["secretName"])
         self.assertEqual(container["image"], "ghcr.io/micw/homedatabroker:master")
         def checksum(deployment):
             return deployment["spec"]["template"]["metadata"]["annotations"]["confighash"]
         self.assertNotEqual(checksum(first), checksum(second))
         self.assertFalse(first["spec"]["template"]["spec"]["automountServiceAccountToken"])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+
+    def test_inline_credential_change_rolls_pod_without_plaintext_in_manifest(self):
+        def revision(password):
+            config = {**SOLAR, "sources": [{**SOLAR["sources"][0], "mqttPassword": password}]}
+            deploy, _, _ = self.render("demo", config=config)
+            self.assertNotIn(password, template("demo", {"image": IMAGE, "config": config}).stdout)
+            return deploy["spec"]["template"]["metadata"]["annotations"]["confighash"]
+        self.assertNotEqual(revision("synthetic:first"), revision("synthetic:second"))
 
     def test_secret_and_overrides(self):
         deployment, container, _ = self.render(

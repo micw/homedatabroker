@@ -1,6 +1,6 @@
-# Set exactly one: inline HDB config for non-sensitive values, or a Secret
-# containing the complete document under key config.yaml. Use a new Secret
-# name on rotation: the read-only subPath mount does not hot-reload.
+# Set exactly one: config (Helm creates a Secret and retains the supplied
+# values in release history), or existingSecret (key config.yaml). Rotate
+# external Secrets by changing their name: subPath does not hot-reload.
 config: {}
 existingSecret: ""
 

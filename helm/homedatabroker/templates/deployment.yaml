@@ -69,16 +69,11 @@ spec:
             readOnly: true
       volumes:
         - name: config
-          {{- if .Values.existingSecret }}
           secret:
-            secretName: {{ .Values.existingSecret | quote }}
+            secretName: {{ .Values.existingSecret | default (printf "%s-config" (include "homedatabroker.fullname" .)) | quote }}
             items:
               - key: config.yaml
                 path: config.yaml
-          {{- else }}
-          configMap:
-            name: {{ include "homedatabroker.fullname" . }}-config
-          {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
