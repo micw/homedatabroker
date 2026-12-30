@@ -62,6 +62,11 @@ class Publish(unittest.TestCase):
         self.loop.until(lambda: self.loop.scrape()[series] == value, f'{series} = {value}')
 
     def connect(self):
+        pair = self.connect_without_metrics()
+        self.expect(CONNECTED, 0)
+        return pair
+
+    def connect_without_metrics(self):
         peer, _ = self.listener.accept()
         self.addCleanup(peer.close)
         peer.settimeout(4)
@@ -73,7 +78,6 @@ class Publish(unittest.TestCase):
         self.assertLess(size, 128)
         body = stream.read(size)
         self.assertTrue(body.startswith(b'\x00\x04MQTT\x04\x02'))  # v3.1.1, clean session
-        self.expect(CONNECTED, 0)
         return peer, stream
 
     def accept(self, peer):
@@ -88,7 +92,7 @@ class Publish(unittest.TestCase):
         self.assertLess(size, 128)
         return stream.read(size)
 
-    def test_recovery(self):
+    def start_loop(self, configure):
         # Reserve the sink first so it cannot reuse a released probe or input port.
         self.listener = socket.socket()
         self.addCleanup(self.listener.close)
@@ -97,7 +101,7 @@ class Publish(unittest.TestCase):
         loop = self.loop = solar.Solar()
         self.addCleanup(loop.doCleanups)
         loop.setUp()
-        loop.yaml.write_text(config(loop.port, self.listener.getsockname()[1]))
+        loop.yaml.write_text(configure(loop.port, self.listener.getsockname()[1]))
         loop.mosquitto()
         loop.app_log = loop.root / 'app.log'
         loop.app = loop.launch([
@@ -105,9 +109,51 @@ class Publish(unittest.TestCase):
             '--health-listen', f'{solar.HOST}:{loop.health}',
         ], loop.app_log)
         loop.until(lambda: 'solar/+ (QoS 2)' in loop.log.read_text(), 'input subscription')
-        self.expect(CONNECTED, 0)
         loop.healthy()
+        return loop
 
+    def test_strict_sum_invalidation_prevents_replay(self):
+        from http.client import HTTPConnection
+
+        def chained(source, sink):
+            return config(source, sink).replace('outputs:', '''  - id: agg
+    type: aggregation
+    cron: '* * * * * *'
+    metrics:
+      - id: power
+        aggregation: sum
+        requireAllInputs: true
+        expireInputsAfter: 2s
+        inputMetrics: [src.x, src.x]
+outputs:''').replace('src.x, topic:', 'agg.power, topic:').replace('maxAge: 2s', 'maxAge: 30s')
+
+        loop = self.start_loop(chained)
+
+        def queued(n):
+            client = HTTPConnection(solar.HOST, loop.health, timeout=1)
+            try:
+                client.request('GET', '/metrics')
+                return f'hdb_output_queue_batches{{output="0"}} {n}' in client.getresponse().read().decode().splitlines()
+            finally:
+                client.close()
+
+        loop.publish('x', '11.25')
+        loop.until(lambda: queued(1), 'pending valid sum')
+        loop.until(lambda: queued(0), 'unavailable sum clears pending publication')
+        loop.publish('y', '3')
+        loop.until(lambda: queued(1), 'pending independent publication')
+        self.listener.listen()
+        peer, stream = self.connect_without_metrics()
+        peer.sendall(b'\x20\x02\x00\x00')
+        self.assertEqual(self.publication(stream), b'\x00\x05out/y3')
+        loop.publish('x', '2.75')
+        self.assertEqual(self.publication(stream), b'\x00\x05out/x5.50')
+        loop.app.terminate()
+        self.assertEqual(loop.app.wait(timeout=4), 0)
+
+    def test_recovery(self):
+        loop = self.start_loop(config)
+        self.expect(CONNECTED, 0)
         # Keep the destination port bound but not listening across the TTL.
         loop.publish('x', '99')
         self.expect('hdb_source_measurements_total{source="0"}', 1)
