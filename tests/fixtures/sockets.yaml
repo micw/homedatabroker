@@ -1,0 +1,24 @@
+sources:
+  - id: sockets
+    type: mqtt
+    mqttHost: mqtt.test.invalid
+    subscribe:
+      - topics: [steckdose/+/SENSOR]
+        qos: 1
+        extract: JSON
+        metric: $(JSON:KEY)
+        time: $(JSON:Time)
+        labels:
+          type: steckdose
+          meter: $(TOPIC:2)
+outputs:
+  - id: vm
+    type: openmetrics
+    url: https://vm.test.invalid/api/v1/import/prometheus
+    metrics:
+      - source: sockets.ENERGY.Total
+        name: totalEnergy
+      - source: sockets.ENERGY.Power
+        name: power
+      - source: sockets.ENERGY.Voltage
+        name: voltage
