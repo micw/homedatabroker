@@ -1,12 +1,12 @@
 # HomeDataBroker
 
-This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). No production cutover yet.
+This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). Migration is incremental.
 
 ## Rust branch images
 
 Pushes to `rust/**` run the Rust checks, chart and loopback tests, and a Docker build with an offline smoke test. Only `rust/implementation` publishes to `ghcr.io/micw/homedatabroker:rust`. This is a moving branch tag; no SHA tags, `latest` or automatic deployment. Record the previous image digest before replacing a running release. A new image alone does not roll out an existing pod.
 
-## Solar bridge: MQTT → VictoriaMetrics
+## MQTT → VictoriaMetrics
 
 The [five-route solar example](tests/fixtures/solar.yaml) uses reserved `.invalid` hosts. Validate it offline, then prepare a private copy with a test MQTT broker and an isolated import destination. Do not send shadow samples into the production series. See [parallel operation and rollback](docs/development/shadow.md).
 
@@ -16,7 +16,7 @@ cargo run --locked -- validate --config tests/fixtures/solar.yaml
 cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1:8080
 ```
 
-- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 subscriptions, 256 metric mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. JSON extraction is described below. No SML or MQTT publishing yet.
+- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 subscriptions, 256 metric mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. JSON and SML extraction are described below. MQTT publishing is not yet supported.
 - [HTTP push](docs/adr/0007-http-output.md): `type: openmetrics`, Prometheus text import, Unix seconds. Basic auth when both credentials are nonblank. Plain HTTP exposes credentials; prefer HTTPS. Rustls checks system roots. No redirects. Enter an absolute URL with an already encoded path/query and no userinfo, fragment or dot segments.
 - Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
 - No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
@@ -43,12 +43,28 @@ A direct field lookup is evaluated once per packet. To visit every numeric leaf 
 
 Optional `time: $(JSON:Time)` reads a date-time string from a flattened field. An explicit offset wins; local device time uses the system zone (set `TZ=Europe/Berlin` for these meters). Missing, invalid or unconfigured time uses packet reception time. [ADR 0008](docs/adr/0008-mqtt-json.md) covers numeric filtering, limits, arrays and DST. No JSONPath expressions or automatic epoch inference.
 
+### Smart meters: binary and hexadecimal SML
+
+Use `extract: SML` for binary MQTT payloads or `SML_HEX` for a continuous hex string. The Java mapping works without a separate MQTT connection:
+
+```yaml
+- topics: [meter/+/sml]
+  extract: SML_HEX
+  metric: grid.$(SML:NAME)
+  labels: {meter: '$(TOPIC:2)', obis: '$(SML:OBIS)'}
+```
+
+For source `mqtt`, select e.g. `{source: mqtt.grid.energyImportTotal, name: energyImportTotal}`. Each numeric reading supplies `$(VALUE)` and `$(UNIT)` by default. Names use the [Java-compatible OBIS table](src/mqtt/sml.rs), falling back to the full OBIS code. Rename unknown codes to valid metric names for HTTP. `$(PAYLOAD)` and JSON placeholders are not available on SML mappings.
+
+Only the first transport frame is used. Transport and message CRCs must pass. Readings use receipt time; a seconds index is not a UTC timestamp. See [ADR 0009](docs/adr/0009-mqtt-sml.md) for the 64-bit integer and 256-reading limits. This is not a serial port driver.
+
 ### Local acceptance tests
 
 Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
 
 ```sh
 python3 tests/solar.py
+python3 -B tests/sml.py
 python3 tests/tls.py --mqtt
 python3 tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored
@@ -72,7 +88,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy` and `mqtt` (RAW or JSON) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 

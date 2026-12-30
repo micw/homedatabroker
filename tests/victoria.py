@@ -92,8 +92,9 @@ def fixed_import(vm):
     print('Raw VM export:', actual)
 
 
-def solar(directory, broker, vm):
+def bridge(directory, broker, vm):
     from paho.mqtt.publish import multiple
+    from sml import frame, readings
 
     mqtt = port()
     topics = [f'solar/+/{"0" if name in ("frequency", "temperature") else "+"}/{name}'
@@ -101,7 +102,9 @@ def solar(directory, broker, vm):
     routes = [{'source': 'mqtt.solar.' + name, 'name': name} for name in NAMES]
     for name in ('totalEnergy', 'power', 'voltage'):
         routes.append({'source': 'mqtt.plug.' + name, 'name': name})
-    config = directory / 'solar.yaml'
+    routes.extend({'source': 'mqtt.grid.' + name, 'name': name}
+                  for name in ('powerTotal', 'energyImportTotal'))
+    config = directory / 'bridge.yaml'
     config.write_text(f'''sources:
   - id: mqtt
     type: mqtt
@@ -125,6 +128,14 @@ def solar(directory, broker, vm):
             value: $(JSON:ENERGY.Total)
           - name: plug.voltage
             value: $(JSON:ENERGY.Voltage)
+      - topics: [meter/binary]
+        extract: SML
+        metric: grid.$(SML:NAME)
+        labels: {{transport: '$(TOPIC:2)', unit: '$(UNIT)'}}
+      - topics: [meter/hex]
+        extract: SML_HEX
+        metric: grid.$(SML:NAME)
+        labels: {{transport: '$(TOPIC:2)', unit: '$(UNIT)'}}
 outputs:
   - id: vm
     type: openmetrics
@@ -143,6 +154,17 @@ outputs:
             messages.append((f'solar/{meter}/{channel}/{name}', str(value), 1, False))
             expected.append(({'__name__': name, 'meter': meter, 'channel': channel,
                               'type': 'solar'}, value))
+
+    # Keep the HTTP assertion for exact u64 values in sml.py: VM stores floats.
+    wire = frame(readings(-125))
+    for transport, data in [('binary', wire), ('hex', wire.hex())]:
+        topic = 'meter/' + transport
+        topics.append(topic)
+        messages.append((topic, data, 1, False))
+        expected.extend([
+            ({'__name__': 'powerTotal', 'transport': transport, 'unit': 'WATT'}, -12.5),
+            ({'__name__': 'energyImportTotal', 'transport': transport, 'unit': 'WATT_HOUR'}, 2**53),
+        ])
 
     log = directory / 'mosquitto.log'
     with log.open('w') as stream, running(directory, 'mosquitto', '-p', str(mqtt), '-v',
@@ -168,7 +190,7 @@ outputs:
             expected.remove((metric, value))
         if expected:
             raise AssertionError(expected)
-        print('Solar samples verified:', len(actual))
+        print('Solar and SML samples verified:', len(actual))
         device = list(samples(vm, 1704067199, 1704067201))
         wanted = [({'__name__': name, 'meter': '01', 'type': 'steckdose'}, 1704067200000, value)
                   for name, value in [('power', 42), ('totalEnergy', 12.5), ('voltage', 231)]]
@@ -196,7 +218,7 @@ def main():
         wait_for(lambda: request(vm, '/health'), process)
         fixed_import(vm)
         if args.broker:
-            solar(Path(tmp), args.broker.resolve(), vm)
+            bridge(Path(tmp), args.broker.resolve(), vm)
         counter = 'vm_rows_invalid_total{type="prometheus"} 0'
         if counter not in request(vm, '/metrics').splitlines():
             raise AssertionError(f'expected {counter}')

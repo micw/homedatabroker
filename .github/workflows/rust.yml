@@ -45,6 +45,7 @@ jobs:
           cargo build --locked
           /usr/bin/python3 tests/chart.py
           /usr/bin/python3 tests/solar.py
+          /usr/bin/python3 -B tests/sml.py
           /usr/bin/python3 tests/tls.py --mqtt
       - name: Build and verify the image on non-publishing branches
         if: steps.branch.outputs.publish != 'true'
