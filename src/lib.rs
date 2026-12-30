@@ -1,5 +1,6 @@
 //! HomeDataBroker domain types and offline configuration.
 
+pub mod aggregation;
 pub mod http;
 pub mod measurement;
 pub mod modbus;
@@ -69,6 +70,7 @@ pub enum Output {
 }
 
 pub enum Source {
+    Aggregation(aggregation::Aggregation),
     Dummy(Dummy),
     Mqtt(mqtt::Mqtt),
     Modbus(modbus::Modbus),
@@ -126,7 +128,9 @@ struct Loader {
 pub fn load(file: &Path) -> Result<Plan, Vec<Diagnostic>> {
     let mut loader = Loader::default();
     loader.visit(file, None);
-    loader.errors.finish(loader.plan)
+    let plan = loader.errors.finish(loader.plan)?;
+    aggregation::Program::compile(&plan).map_err(|why| vec![why])?;
+    Ok(plan)
 }
 
 impl Loader {
@@ -245,6 +249,16 @@ impl Loader {
             }
         }
         match (section, kind.as_deref()) {
+            ("sources", Some("aggregation")) => {
+                if let (Some(id), Some(config)) =
+                    (id, aggregation::Aggregation::decode_fields(fields, errors))
+                {
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Aggregation(config),
+                    });
+                }
+            }
             ("sources", Some("dummy")) => {
                 if let (Some(id), Some(config)) = (id, Dummy::decode_fields(fields, errors)) {
                     self.plan.sources.push(Component {

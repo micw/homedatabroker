@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !src/*.rs
+!src/aggregation/*.rs
 !src/http/*.rs
 !src/mqtt/*.rs
 !src/modbus/*.rs

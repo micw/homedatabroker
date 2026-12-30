@@ -12,6 +12,8 @@ struct Counts {
     connected: bool,
     sessions_failed: u64,
     polls_failed: u64,
+    missing: u64,
+    overflow: u64,
     reconnects: u64,
     decode: u64,
     expansion: u64,
@@ -47,6 +49,16 @@ impl Source {
         c.reconnects = c.reconnects.saturating_add(1);
     }
 
+    pub(crate) fn unavailable(&self, overflow: bool) {
+        let mut c = self.counts();
+        let count = if overflow {
+            &mut c.overflow
+        } else {
+            &mut c.missing
+        };
+        *count = count.saturating_add(1);
+    }
+
     pub(crate) fn poll_failed(&self) {
         let mut c = self.counts();
         c.polls_failed = c.polls_failed.saturating_add(1);
@@ -77,6 +89,7 @@ impl Source {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
+    Aggregation,
     Dummy,
     Mqtt,
     Modbus,
@@ -181,6 +194,24 @@ impl Metrics {
                     text,
                     "hdb_source_errors_total{{source=\"{i}\",reason=\"{reason}\"}} {n}"
                 );
+            }
+        }
+        if sources.iter().any(|(kind, _)| *kind == Kind::Aggregation) {
+            header(
+                &mut text,
+                "hdb_aggregation_unavailable_total",
+                "counter",
+                "Scheduled results unavailable by reason.",
+            );
+            for (i, (kind, c)) in sources.iter().enumerate() {
+                if *kind == Kind::Aggregation {
+                    for (reason, n) in [("missing", c.missing), ("overflow", c.overflow)] {
+                        let _ = writeln!(
+                            text,
+                            "hdb_aggregation_unavailable_total{{source=\"{i}\",reason=\"{reason}\"}} {n}"
+                        );
+                    }
+                }
             }
         }
         let mut output_family = |name: &str,

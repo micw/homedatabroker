@@ -1,4 +1,4 @@
-//! First runnable slice: scheduled test measurements to serial console workers.
+//! Wire configured sources, scheduled sums and independent output workers.
 use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, metrics, queue};
 use crate::{Plan, measurement::MeasurementBatch, routing::Router};
 use std::{
@@ -99,12 +99,17 @@ pub async fn run_with_probes(
 ) -> Result<String, String> {
     preflight(&plan)?;
     let router = Arc::new(plan.router()?);
+    let program = crate::aggregation::Program::compile(&plan).map_err(|why| why.to_string())?;
+    let mut sum_stats = Vec::new();
     let mut telemetry = metrics::Metrics::default();
     let mut generators = Vec::new();
     let mut brokers = Vec::new();
     let mut groups = crate::modbus::Groups::default();
     for crate::Component { id, config } in plan.sources {
         match config {
+            crate::Source::Aggregation(_) => {
+                sum_stats.push(telemetry.source(metrics::Kind::Aggregation))
+            }
             crate::Source::Dummy(config) => generators.push((
                 Generator::new(crate::Component { id, config })?,
                 telemetry.source(metrics::Kind::Dummy),
@@ -152,38 +157,32 @@ pub async fn run_with_probes(
             }
         }
     }
-    let outputs = Arc::new(outputs);
+    let ingress = Ingress {
+        router,
+        outputs: Arc::new(outputs),
+        inputs: program.inputs.clone(),
+    };
+    if !sum_stats.is_empty() {
+        let sink = ingress.clone();
+        tasks.source(|worker| program.run(worker, sum_stats, move |batch| sink.forward(&batch)));
+    }
     for (generator, source_stats) in generators {
-        tasks.source(|worker| {
-            produce(
-                worker,
-                generator,
-                source_stats,
-                router.clone(),
-                outputs.clone(),
-            )
-        });
+        tasks.source(|worker| produce(worker, generator, source_stats, ingress.clone()));
     }
     for (source, source_stats) in brokers {
-        let outputs = outputs.clone();
-        let router = router.clone();
+        let sink = ingress.clone();
         tasks.source(|worker| {
             crate::mqtt::run_observed(source, worker, source_stats.clone(), move |batch| {
-                if !router.within_limit(&batch, 512) {
-                    source_stats.projection_failed();
-                    super::notice("ERROR MQTT acquisition exceeds projection limit".into());
-                    return Ok(());
-                }
-                dispatch(&outputs, router.route(&batch))
+                sink.receive(&batch, &source_stats)
             })
         });
     }
-    // Each successful register read emits one measurement. The preflight
-    // limit on total rules therefore also bounds this acquisition's fan-out.
+    // Each register read emits one measurement, so the total rule limit
+    // also bounds Modbus fan-out. Only sources may retain senders during drain.
     groups.start(&mut tasks, move |batch| {
-        dispatch(&outputs, router.route(&batch))
+        ingress.inputs.observe(&batch);
+        ingress.forward(&batch)
     });
-    // Only source tasks retain senders during shutdown.
     let result = if let Some(listener) = listener {
         let health = tasks.health();
         supervise(
@@ -257,12 +256,34 @@ async fn probe_failure_does_not_cancel_drain() {
     drained.await.unwrap();
 }
 
+#[derive(Clone)]
+struct Ingress {
+    router: Arc<Router>,
+    outputs: Arc<HashMap<String, queue::Sender>>,
+    inputs: Arc<crate::aggregation::Inputs>,
+}
+
+impl Ingress {
+    fn receive(&self, batch: &MeasurementBatch, stats: &metrics::Source) -> WorkerResult {
+        self.inputs.observe(batch);
+        if !self.router.within_limit(batch, 512) {
+            stats.projection_failed();
+            super::notice("ERROR acquisition exceeds projection limit".into());
+            return Ok(());
+        }
+        self.forward(batch)
+    }
+
+    fn forward(&self, batch: &MeasurementBatch) -> WorkerResult {
+        dispatch(&self.outputs, self.router.route(batch))
+    }
+}
+
 async fn produce(
     worker: Worker,
     mut source: Generator,
     stats: metrics::Source,
-    router: Arc<Router>,
-    outputs: Arc<HashMap<String, queue::Sender>>,
+    ingress: Ingress,
 ) -> WorkerResult {
     loop {
         let tick = Instant::now() + source.delay(SystemTime::now());
@@ -275,7 +296,7 @@ async fn produce(
         }
         let batch = source.sample(SystemTime::now(), std::time::Instant::now())?;
         stats.measurements(batch.measurements.len());
-        dispatch(&outputs, router.route(&batch))?;
+        ingress.receive(&batch, &stats)?;
     }
 }
 

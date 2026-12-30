@@ -249,6 +249,53 @@ fn modbus_checks_address_span_and_fields_without_connecting() {
 }
 
 #[test]
+fn sums_validate_graph_and_mark_invalid_input_locations() {
+    let source = "sources:\n- id: a\n  type: aggregation\n  cron: '*/5 * * * * *'\n  metrics:\n    - {id: total, aggregation: sum, inputMetrics: [b.power], expireInputsAfter: 30s}\n- id: b\n  type: aggregation\n  cron: '14/15 * * * * *'\n  metrics:\n    - {id: power, aggregation: sum, inputMetrics: [raw.power], requireAllInputs: true}";
+    validate(source, &[], 0);
+    for input in ["a.total", "b.power"] {
+        let graph = source.replace("raw.power", input);
+        let errors = validate("includes: [graph.yaml]", &[("graph.yaml", &graph)], 1);
+        assert!(
+            errors.contains("graph.yaml:") && errors.contains("dependency cycle"),
+            "{errors}"
+        );
+    }
+    let duplicate = format!("{source}\n    - {{id: power, aggregation: sum, inputMetrics: [x.y]}}");
+    assert!(validate(&duplicate, &[], 1).contains("duplicate aggregation result"));
+    for (before, after, field) in [
+        ("30s", "-1s", "expireInputsAfter"),
+        ("30s", "secret-token", "expireInputsAfter"),
+        ("*/5", "*/0", "cron"),
+        ("sum,", "avg,", "aggregation"),
+        ("[b.power]", "[]", "inputMetrics"),
+        ("b.power", "secret-token", "inputMetrics[0]"),
+    ] {
+        let errors = validate(&source.replace(before, after), &[], 1);
+        assert!(errors.contains(&format!(".{field}:")), "{errors}");
+    }
+}
+
+#[test]
+fn sum_plan_has_bounded_results_and_dependencies() {
+    let spec = |nodes: usize, terms: usize| {
+        let refs = vec!["in.x"; terms].join(", ");
+        let mut text = String::from(
+            "sources:\n- id: a\n  type: aggregation\n  cron: '* * * * * *'\n  metrics:\n",
+        );
+        for i in 0..nodes {
+            text.push_str(&format!(
+                "    - {{id: m{i}, aggregation: sum, inputMetrics: [{refs}]}}\n"
+            ));
+        }
+        text
+    };
+    validate(&spec(256, 16), &[], 0);
+    for (nodes, terms) in [(257, 1), (17, 256), (1, 257)] {
+        validate(&spec(nodes, terms), &[], 1);
+    }
+}
+
+#[test]
 fn rejects_invalid_structure_and_present_but_empty_values() {
     for yaml in [
         "[]",
