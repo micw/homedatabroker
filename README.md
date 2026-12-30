@@ -21,6 +21,24 @@ cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1
 - Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
 - No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
 
+### Operational metrics
+
+With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metrics` for a Prometheus text 0.0.4 snapshot. There is no separate port or authentication. Restrict access to trusted scrapers if listening beyond loopback. This endpoint reports broker operation, not sensor readings. A failed destination or lost MQTT session does not disable probes or scraping.
+
+`source` and `output` are zero-based positions in the loaded configuration, not component IDs. Reordering components changes the mapping. Counters reset on process restart. See [ADR 0011](docs/adr/0011-operational-metrics.md).
+
+| Metric | Meaning |
+| --- | --- |
+| `hdb_source_measurements_total` | Measurements produced before routing, including unmapped readings. |
+| `hdb_source_connected` | MQTT only: 1 after the current session's complete successful SUBACK, otherwise 0. |
+| `hdb_source_reconnects_total` | MQTT attempts after the first. |
+| `hdb_source_errors_total` | `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
+| `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
+| `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
+| `hdb_output_dropped_batches_total` | Deliveries refused at queue admission (capacity or size). |
+| `hdb_output_requests_total`, `hdb_output_retries_total` | HTTP attempts and the subset that are retries. |
+| `hdb_output_measurements_total` | Final `result`: `accepted`, `dropped` before admission, `invalid`, `oversize` after encoding, `rejected`, `unsent` or `unknown`. A successful POST is not proof of storage. |
+
 ### Numeric values and delivery limits
 
 The broker uses [one decimal type](docs/adr/0010-decimal-values.md). RAW and JSON numbers are parsed directly, including scientific notation. SML uses the integer coefficient and decimal exponent. Console and HTTP preserve fractional trailing zeros: `-1.2300e-2` becomes `-0.012300`. Do not depend on the old integer/float distinction when consuming text. Previously out-of-range integers may now participate in JSON iteration.
