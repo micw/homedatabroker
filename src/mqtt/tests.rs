@@ -108,7 +108,7 @@ fn config(mappings: &str) -> Mqtt {
 
 #[test]
 fn reject_invalid_fields_at_their_yaml_paths() {
-    let errors = decode("mqttHost: mqtt\nmqttPort: 0\nsubscribe:\n- topics: ['a/#/b', 'prefix+', '']\n  metric: $(TOPIC:0)\n  unit: $(TOPIC:x)\n  extract: JSON\n  qos: 3\n  retained: true\n  labels: {id: 1, id: 2}").err().unwrap();
+    let errors = decode("mqttHost: mqtt\nmqttPort: 0\nsubscribe:\n- topics: ['a/#/b', 'prefix+', '']\n  metric: $(TOPIC:0)\n  unit: $(TOPIC:x)\n  extract: SML\n  qos: 3\n  retained: true\n  labels: {id: 1, id: 2}").err().unwrap();
     for suffix in [
         "mqttPort",
         "topics[0]",
@@ -230,6 +230,84 @@ fn overlapping_filters_preserve_mapping_order_identity_and_retention_policy() {
     let retained = c.acquisition("solar", &p).unwrap().measurements;
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0].key, samples[1].key);
+}
+
+#[test]
+fn json_preserves_sorted_dotted_paths_and_exact_numeric_boundaries() {
+    let c = config(
+        "- topics: [meter]\n  extract: JSON\n  metric: prefix.$(JSON:KEY)\n  time: $(JSON:meta.Time)\n  labels: {field: $(JSON:KEY)}",
+    );
+    let parse = |text: &str| c.acquisition("socket", &Publish::new("meter", QoS::AtMostOnce, text));
+    let m = parse(r#"{"meta":{"Time":"2024-01-01T00:00:00.123Z"},"z":[0,{"x":"1.5e2"}],"a":18446744073709551615,"b":-9223372036854775808,"bad":[null,true,"NaN",1e999,18446744073709551616,-9223372036854775809]}"#).unwrap().measurements;
+    assert_eq!(m.len(), 4);
+    for (sample, (key, value)) in m.iter().zip([
+        ("a", Value::Unsigned(u64::MAX)),
+        ("b", Value::Integer(i64::MIN)),
+        ("z.1", Value::Integer(0)),
+        ("z.2.x", Value::Float(150.0)),
+    ]) {
+        assert_eq!(sample.key.name.0, format!("prefix.{key}"));
+        assert_eq!(sample.key.labels["field"], key);
+        assert_eq!(sample.value, value);
+        assert_eq!(
+            sample.timestamp,
+            std::time::UNIX_EPOCH + Duration::from_millis(1704067200123)
+        );
+    }
+    assert_eq!(
+        parse("42").unwrap().measurements[0].key.name.0,
+        "prefix.VALUE"
+    );
+    assert!(parse(r#"{"a.b":2,"a":{"b":1}}"#).is_none());
+    assert!(parse("{'a':1}").is_none());
+}
+
+#[test]
+fn json_limits_are_atomic_and_do_not_discard_raw_siblings() {
+    let mapping = "- topics: [meter]\n  extract: JSON\n  metric: $(JSON:KEY)\n";
+    let c = config(&(mapping.repeat(2) + "- topics: [meter]\n  metric: raw\n  value: 7"));
+    let count = |text: &str| {
+        let samples = c
+            .acquisition("s", &Publish::new("meter", QoS::AtMostOnce, text))
+            .unwrap()
+            .measurements;
+        assert_eq!(samples.last().unwrap().key.name.0, "raw");
+        samples.len()
+    };
+    let array = |n: usize| format!("[{}]", vec!["1"; n].join(","));
+    assert_eq!(count(&array(255)), 511);
+    assert_eq!(count(&array(256)), 1);
+    assert_eq!(count("{"), 1);
+    assert_eq!(count(&format!("{}1{}", "[".repeat(25), "]".repeat(25))), 1);
+    let single = config(mapping);
+    assert_eq!(
+        single
+            .acquisition("s", &Publish::new("meter", QoS::AtMostOnce, array(256)))
+            .unwrap()
+            .measurements
+            .len(),
+        256
+    );
+    assert!(
+        single
+            .acquisition("s", &Publish::new("meter", QoS::AtMostOnce, array(257)))
+            .is_none()
+    );
+}
+
+#[test]
+fn time_requires_a_json_field_and_json_extraction() {
+    for selector in ["$(VALUE)", "$(JSON:)", "$(JSON:a..b)", "$(JSON:a)$(JSON:b)"] {
+        let err=decode(&format!("mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metric: x\n  extract: JSON\n  time: '{selector}'")).err().unwrap();
+        assert_eq!(err[0].path, "sources[0].subscribe[0].time");
+    }
+    for field in ["time: $(JSON:Time)", "unit: $(JSON:KEY)"] {
+        let c = decode(&format!(
+            "mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metric: x\n  {field}"
+        ))
+        .unwrap();
+        assert!(c.validate().is_err());
+    }
 }
 
 #[test]

@@ -1,0 +1,122 @@
+//! Bounded dotted-key index shared by all JSON subscriptions for a packet.
+use super::MAX_FIELD;
+use hdb_config::{Config, Cursor, Errors};
+use jiff::{fmt::temporal::Pieces, tz::TimeZone};
+use serde_json::value::RawValue;
+use std::{collections::BTreeMap, time::SystemTime};
+
+pub(super) struct TimeField(String);
+
+impl Config for TimeField {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        let text = c.scalar(errors)?;
+        if text.len() <= MAX_FIELD
+            && let Some(path) = text
+                .strip_prefix("$(JSON:")
+                .and_then(|s| s.strip_suffix(')'))
+            && !path.contains(['(', ')'])
+            && path.split('.').all(|part| !part.trim().is_empty())
+        {
+            return Some(Self(path.into()));
+        }
+        c.error(errors, "expected a single $(JSON:field) time selector");
+        None
+    }
+}
+
+fn device_time(text: &str, zone: &TimeZone) -> Option<SystemTime> {
+    let parts = Pieces::parse(text).ok()?;
+    let dt = parts.date().to_datetime(parts.time()?);
+    // Explicit offsets win. Avoid looking up arbitrary zone names from the wire.
+    let stamp = match parts.offset() {
+        Some(offset) => offset.to_numeric_offset().to_timestamp(dt),
+        None if parts.time_zone_annotation().is_none() => zone.to_timestamp(dt),
+        None => return None,
+    };
+    stamp.ok()?.try_into().ok()
+}
+
+#[test]
+fn berlin_gap_overlap_and_absolute_instants() {
+    let berlin = TimeZone::get("Europe/Berlin").unwrap();
+    for (device, utc) in [
+        ("2024-03-31T02:30:00", "2024-03-31T01:30:00Z"),
+        ("2024-10-27T02:30:00", "2024-10-27T00:30:00Z"),
+        ("2024-10-27T02:30:00+01:00", "2024-10-27T01:30:00Z"),
+        ("2024-07-01T10:00:00.123Z", "2024-07-01T10:00:00.123Z"),
+    ] {
+        assert_eq!(
+            device_time(device, &berlin).unwrap(),
+            SystemTime::try_from(utc.parse::<jiff::Timestamp>().unwrap()).unwrap()
+        );
+    }
+    for bad in ["2024-01-01", "2024-02-31T09:00:00", "1700000000", "bad"] {
+        assert_eq!(device_time(bad, &berlin), None);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Fields(BTreeMap<String, String>);
+
+impl Fields {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let mut fields = Self::default();
+        fields.visit(serde_json::from_str(text).ok()?, String::new(), 0)?;
+        Some(fields)
+    }
+
+    fn visit(&mut self, raw: &RawValue, path: String, depth: usize) -> Option<()> {
+        if depth > 24 || path.len() > MAX_FIELD {
+            return None;
+        }
+        let child = |key: &str| {
+            if depth == 0 {
+                key.to_owned()
+            } else {
+                format!("{path}.{key}")
+            }
+        };
+        let text = raw.get();
+        match text.as_bytes().first()? {
+            b'{' => {
+                let object: BTreeMap<String, &RawValue> = serde_json::from_str(text).ok()?;
+                for (key, value) in object {
+                    self.visit(value, child(&key), depth + 1)?;
+                }
+            }
+            b'[' => {
+                let array: Vec<&RawValue> = serde_json::from_str(text).ok()?;
+                for (index, value) in array.into_iter().enumerate() {
+                    self.visit(value, child(&(index + 1).to_string()), depth + 1)?;
+                }
+            }
+            b'n' | b't' | b'f' => (),
+            _ => {
+                // Raw numeric tokens go through the same range checks as RAW MQTT.
+                let value: String = if text.starts_with('"') {
+                    serde_json::from_str(text).ok()?
+                } else {
+                    text.into()
+                };
+                if value.len() <= MAX_FIELD {
+                    let key = if depth == 0 { "VALUE".into() } else { path };
+                    if self.0.len() >= 256 || self.0.insert(key, value).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn timestamp(&self, selector: &TimeField) -> Option<SystemTime> {
+        device_time(self.0.get(&selector.0)?, &TimeZone::system())
+    }
+
+    pub(super) fn numbers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .filter(|(_, value)| super::mapping::number(value).is_some())
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+}

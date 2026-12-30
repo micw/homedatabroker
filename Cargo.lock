@@ -333,6 +333,7 @@ dependencies = [
  "reqwest",
  "rumqttc-v4-next",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

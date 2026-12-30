@@ -1,6 +1,7 @@
-//! MQTT 3.1.1 RAW input. One PUBLISH is one acquisition, even when several
-//! subscription mappings match. Connection state never gates local readiness.
+//! MQTT 3.1.1 RAW and JSON input. One PUBLISH is one acquisition, even when
+//! several subscription mappings match. Remote state never gates readiness.
 mod connection;
+mod json;
 mod mapping;
 #[cfg(test)]
 mod tests;
@@ -36,8 +37,9 @@ struct Subscription {
     qos: Level,
     #[config(default = Retained::Ignore)]
     retained: Retained,
-    #[config(rename = "extract", default = Raw)]
-    _extract: Raw,
+    #[config(default = Extract::Raw)]
+    extract: Extract,
+    time: Option<json::TimeField>,
     metric: Template,
     #[config(default = Template::value())]
     value: Template,
@@ -50,7 +52,11 @@ struct Subscription {
 struct Port(u16);
 struct Filter(String);
 struct Level(QoS);
-struct Raw;
+#[derive(Clone, Copy, PartialEq)]
+enum Extract {
+    Raw,
+    Json,
+}
 enum Retained {
     Ignore,
     Accept,
@@ -93,13 +99,15 @@ impl Config for Level {
     }
 }
 
-impl Config for Raw {
+impl Config for Extract {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
-        if c.scalar(errors)? == "RAW" {
-            Some(Self)
-        } else {
-            c.error(errors, "only RAW extraction is supported");
-            None
+        match c.scalar(errors)? {
+            "RAW" => Some(Self::Raw),
+            "JSON" => Some(Self::Json),
+            _ => {
+                c.error(errors, "expected RAW or JSON extraction");
+                None
+            }
         }
     }
 }
@@ -129,7 +137,7 @@ impl Mqtt {
         {
             return Err("invalid MQTT credentials or credential longer than 4096 bytes");
         }
-        // One observation per mapping at most, regardless of filter overlap.
+        // Each mapping runs once per matching packet, regardless of filter overlap.
         if self.subscribe.len() > 32
             || self.subscribe.iter().map(|s| s.topics.len()).sum::<usize>() > 64
         {
