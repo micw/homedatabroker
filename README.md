@@ -30,6 +30,7 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | Metric | Meaning |
 | --- | --- |
 | `hdb_source_measurements_total` | Measurements produced before routing, including unmapped readings. |
+| `hdb_aggregation_unavailable_total` | Scheduled results omitted per aggregation source: `reason="missing"` for strict inputs, `reason="overflow"` for arithmetic limits. |
 | `hdb_source_connected` | MQTT only: 1 after the current session's complete successful SUBACK, otherwise 0. |
 | `hdb_source_reconnects_total` | MQTT attempts after the first. |
 | `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
@@ -90,6 +91,14 @@ Each `type: input` metric reads one or two consecutive input registers (FC04) at
 
 Sources with the same transport, configured host and effective port share one worker and socket. It polls metrics in declaration order. A failure ends that source's current poll but leaves earlier readings intact; another unit can continue. The three-second deadline covers resolution, connection, request and response. Transport, timeout and malformed-frame failures discard the socket. A valid device exception keeps it. The next scheduled poll retries without replaying missed ticks. See [ADR 0012](docs/adr/0012-modbus-input.md).
 
+## Scheduled sums
+
+Run `cargo run --locked -- run --config tests/fixtures/aggregation.yaml` for a [local chained example](tests/fixtures/aggregation.yaml). A source with `type: aggregation` runs on `cron`. Each metric specifies `id`, `aggregation: sum`, a nonempty `inputMetrics` list and optionally `unit`, `expireInputsAfter` and `requireAllInputs`. Units are not converted.
+
+Each reference selects exactly one **unlabeled** `source.metric` before output mapping. Dots after the first belong to the metric name. Repeating an input counts it twice. Only referenced inputs are retained; a missing update does not clear a reading. The last arrival wins. Expiry uses elapsed time since receipt, not device time. Exactly at the limit the value is still valid. Omit the limit for no expiry. Use e.g. `30s`, `500ms` or `PT1M` (bare integers are milliseconds).
+
+By default, missing or expired inputs contribute nothing and an entirely missing set produces `0`. With `requireAllInputs: true`, any missing input makes the result unavailable. This immediately replaces its previous value for downstream sums; neither HTTP nor console receives a fake zero. A sum not due retains its previous state. Due dependencies are calculated first, regardless of YAML order, without waiting for physical sources scheduled at the same time. Results use the calculation timestamp. Cycles and duplicate result IDs within a source are rejected. Limits: 256 sums, 256 terms per sum and 4096 references per plan. See [ADR 0013](docs/adr/0013-scheduled-sums.md).
+
 ## Local acceptance tests
 
 Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
@@ -98,6 +107,7 @@ Build with `cargo build --locked` first. The following additional tests run on l
 python3 tests/solar.py
 python3 -B tests/sml.py
 python3 -B tests/modbus.py
+python3 -B tests/aggregation.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored
@@ -111,7 +121,7 @@ cargo run --locked -- run --config tests/fixtures/dummy-console.yaml
 
 This produces `dummy.dummy1` and `dummy.dummy3` every two seconds, not the unmapped `dummy.dummy2`. Lines contain local ISO 8601 time with milliseconds and an explicit offset (e.g. `2026-12-29T18:32:00.001+01:00`), the exact reference, a synthetic number and the optional unit. Jiff uses the system time zone; install zoneinfo and set `TZ` as appropriate. Ctrl-C or SIGTERM on Unix stops input and gives all outputs a **shared** 20 seconds to finish. Local failure or incomplete drain exits nonzero. On exit, losses are reported as dropped, queued but unsent, or in flight with unknown outcome. Final stderr reporting is best effort (100 ms limit so a blocked log pipe cannot hang shutdown). There is no durable storage.
 
-The dummy and Modbus sources implement a subset of Spring cron. Use `*`, `*/N`, a fixed second `s` or `s/N` (s: 0–59, N: 1–60), then five `*` fields. Steps restart at minute boundaries. For example, `14/15 * * * * *` fires at seconds 14, 29, 44 and 59. Unsupported expressions and nonpositive or nonfinite dummy range widths fail before workers start. Dummy values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
+Dummy, Modbus and aggregation sources implement a subset of Spring cron. Use `*`, `*/N`, a fixed second `s` or `s/N` (s: 0–59, N: 1–60), then five `*` fields. Steps restart at minute boundaries. For example, `14/15 * * * * *` fires at seconds 14, 29, 44 and 59. Unsupported expressions and nonpositive or nonfinite dummy range widths fail before workers start. Dummy values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
 
 The current-thread Tokio runtime (MIT) provides async workers, timers, bounded channels and signal handling without a multithread executor. Each console output has a bounded FIFO (64 batches and 1 MiB estimated payload including in-flight data, not an RSS cap) and one blocking writer thread. Full queues reject newest deliveries independently. [ADR 0005](docs/adr/0005-runtime.md) describes the internal probes: local workers check in during healthy idle periods, but a stalled worker fails after 30 seconds. Remote connectivity and queue saturation belong in operational monitoring rather than liveness or readiness.
 
@@ -121,7 +131,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy`, `modbus-tcp`, `modbus-udp` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It checks Modbus schedules and register spans but does **not** evaluate dummy cron syntax, resolve metric references or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 

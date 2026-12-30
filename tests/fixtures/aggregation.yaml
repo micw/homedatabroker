@@ -1,0 +1,33 @@
+# Synthetic local example: a downstream result declared before its dependency.
+sources:
+  - id: combined
+    type: aggregation
+    cron: "*/5 * * * * *"
+    metrics:
+      - id: power
+        aggregation: sum
+        inputMetrics: [solar.power, meters.battery]
+        expireInputsAfter: 30s
+        requireAllInputs: true
+        unit: W
+  - id: solar
+    type: aggregation
+    cron: "*/5 * * * * *"
+    metrics:
+      - id: power
+        aggregation: sum
+        inputMetrics: [meters.east, meters.west]
+        expireInputsAfter: 30s
+        unit: W
+  - id: meters
+    type: dummy
+    cron: "* * * * * *"
+    metrics:
+      - {id: east, unit: W, maxValue: 200}
+      - {id: west, unit: W, maxValue: 300}
+      - {id: battery, unit: W, maxValue: 100}
+outputs:
+  - id: debug
+    type: console
+    metrics:
+      - source: combined.power
