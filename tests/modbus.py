@@ -234,7 +234,8 @@ class Modbus(unittest.TestCase):
             count = sum(x.startswith(name) for x in expected)
             self.assertIn(f'hdb_source_measurements_total{{source="{index}"}} {count}', stats)
         self.app.terminate()
-        self.assertEqual(self.app.wait(timeout=5), 0, self.log.read_text())
+        # The pending read has a 3 s deadline. Shutdown must cancel it immediately.
+        self.assertEqual(self.app.wait(timeout=2), 0, self.log.read_text())
         # Strip timestamps; cross-source delivery order is not specified.
         actual = [line.partition(' ')[2] for line in self.console.read_text().splitlines()]
         self.assertCountEqual(actual, expected)

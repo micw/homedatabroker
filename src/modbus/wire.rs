@@ -1,4 +1,4 @@
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, pin::Pin, time::Duration};
 
 use rmodbus::client::ModbusRequest;
 use tokio::{
@@ -26,7 +26,12 @@ impl From<io::Error> for Error {
     }
 }
 
+type Lookup = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+
 pub(super) struct Client {
+    // Dropping a Tokio lookup does not stop the OS resolver. Keep at most
+    // one per endpoint across exchange timeouts instead of queuing more.
+    lookup: Option<Lookup>,
     endpoint: Endpoint,
     peer: Option<Peer>,
     transaction: u16,
@@ -36,6 +41,7 @@ impl Client {
     pub(super) fn new(endpoint: Endpoint) -> Self {
         Self {
             endpoint,
+            lookup: None,
             peer: None,
             transaction: 0,
         }
@@ -54,7 +60,15 @@ impl Client {
         timeout(Duration::from_secs(3), async {
             let mut peer = match peer {
                 Some(peer) => peer,
-                None => Peer::connect(&self.endpoint).await?,
+                None => {
+                    let lookup = self.lookup.get_or_insert_with(|| {
+                        let address = (self.endpoint.host.clone(), self.endpoint.port);
+                        Box::pin(async move { Ok(lookup_host(address).await?.collect()) })
+                    });
+                    let addresses = lookup.await;
+                    self.lookup = None;
+                    Peer::connect(self.endpoint.protocol, &addresses?).await?
+                }
             };
             let result = peer.exchange(&request, &bytes).await;
             if matches!(result, Ok(_) | Err(Error::Exception(_))) {
@@ -73,12 +87,11 @@ enum Peer {
 }
 
 impl Peer {
-    async fn connect(endpoint: &Endpoint) -> Result<Self, Error> {
-        let address = (endpoint.host.as_str(), endpoint.port);
-        match endpoint.protocol {
-            Protocol::Tcp => Ok(Self::Tcp(TcpStream::connect(address).await?)),
+    async fn connect(protocol: Protocol, addresses: &[SocketAddr]) -> Result<Self, Error> {
+        match protocol {
+            Protocol::Tcp => Ok(Self::Tcp(TcpStream::connect(addresses).await?)),
             Protocol::Udp => {
-                for remote in lookup_host(address).await? {
+                for remote in addresses {
                     let local = if remote.is_ipv4() {
                         "0.0.0.0:0"
                     } else {
@@ -176,6 +189,27 @@ fn decode(request: &ModbusRequest, frame: &[u8]) -> Result<Vec<u8>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_lookup_is_reused_and_cleared_on_completion() {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
+            let mut client = Client::new(Endpoint {
+                protocol,
+                host: "127.0.0.1".into(),
+                port: 502,
+            });
+            let (done, wait) = tokio::sync::oneshot::channel();
+            client.lookup = Some(Box::pin(async move { wait.await.unwrap() }));
+            for _ in 0..3 {
+                assert_eq!(client.read(1, 0, 1).await, Err(Error::Timeout));
+                assert!(!done.is_closed());
+            }
+            done.send(Err(io::Error::other("synthetic lookup failed")))
+                .unwrap();
+            assert_eq!(client.read(1, 0, 1).await, Err(Error::Transport));
+            assert!(client.lookup.is_none());
+        }
+    }
 
     #[test]
     fn fc04_and_register_span() {
