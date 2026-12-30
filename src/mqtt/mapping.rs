@@ -86,6 +86,14 @@ impl Template {
         Ok(Self(parts.into()))
     }
 
+    fn is_bare_value(&self) -> bool {
+        let mut parts = self
+            .0
+            .iter()
+            .filter(|p| !matches!(p, Part::Literal(s) if s.trim().is_empty()));
+        matches!((parts.next(), parts.next()), (Some(Part::Value), None))
+    }
+
     fn literal(&self, extract: Extract) -> Option<String> {
         if self.0.iter().all(|p| {
             matches!(p, Part::Literal(_)) || (!extract.is_sml() && matches!(p, Part::Unit))
@@ -358,7 +366,8 @@ impl Metric {
         // fractional zeros. Keep the original text for labels, not f64 rounding.
         let numeric = match rendered.trim().split_once('.') {
             Some((whole, fraction))
-                if input.reading.is_some_and(|r| r.value == rendered.trim())
+                if input.reading.is_some()
+                    && self.value.is_bare_value()
                     && fraction.bytes().all(|b| b == b'0') =>
             {
                 whole

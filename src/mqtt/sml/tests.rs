@@ -158,6 +158,32 @@ fn negative_scalers_preserve_integral_measurements_without_changing_label_text()
 }
 
 #[test]
+fn a_coincident_literal_or_topic_is_not_a_scaled_reading() {
+    use crate::measurement::Value;
+    use rumqttc::{Publish, QoS};
+    let source = super::super::tests::config(
+        r#"- topics: [meter/+]
+  extract: SML
+  metrics:
+    - {name: constant, value: '1.0'}
+    - {name: topic, value: '$(TOPIC:2)'}
+    - {name: original, value: ' $(VALUE) ' }"#,
+    );
+    let wire = frame(&messages(&[
+        ListEntry::number(Obis::POWER, Unit::W, -1, 10),
+        POWER,
+    ]));
+    let m = source
+        .acquisition("s", &Publish::new("meter/1.0", QoS::AtMostOnce, wire))
+        .unwrap()
+        .measurements;
+    assert_eq!(m.len(), 6);
+    assert!(m[..4].iter().all(|r| r.value == Value::Float(1.0)));
+    assert_eq!(m[4].value, Value::Integer(1));
+    assert_eq!(m[5].value, Value::Float(-12.3));
+}
+
+#[test]
 fn integer_scaling_never_wraps_or_rounds_an_overflow() {
     let wire = frame(&messages(&[
         ListEntry::unsigned(Obis::ENERGY_IMPORT, Unit::WH, 1, u64::MAX),
