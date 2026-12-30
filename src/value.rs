@@ -1,5 +1,5 @@
 //! Decimal invariants at the measurement boundary (ADR 0010).
-use bigdecimal::{BigDecimal, Zero};
+use bigdecimal::{BigDecimal, Zero, num_bigint::BigInt};
 use std::{fmt, str::FromStr};
 
 const MAX_TOKEN_BYTES: usize = 256;
@@ -81,6 +81,48 @@ impl Value {
     /// Scientific notation keeps even the smallest subnormal within the token limit.
     pub fn from_f64(value: f64) -> Result<Self, &'static str> {
         format!("{value:e}").parse()
+    }
+
+    /// Sum up to 256 values exactly (zero for no terms). Keep the greatest
+    /// operand scale unless dropping trailing zeros is necessary to fit.
+    /// Return `None` for too many terms or an unrepresentable result.
+    pub fn checked_sum<'a>(values: impl IntoIterator<Item = &'a Value>) -> Option<Value> {
+        const MAX_TERMS: usize = 256;
+        const MAX_DIGITS: usize = 256;
+
+        let mut values = values.into_iter();
+        let Some(first) = values.next() else {
+            return Some(Self::from(0_i64));
+        };
+        let (mut sum, mut scale) = first.0.as_bigint_and_exponent();
+        // Align integer coefficients without rounding. Even before cancellation
+        // we need at most 256 + 2048 (scale gap) + 3 (carry) decimal digits.
+        for (index, value) in values.enumerate() {
+            if index >= MAX_TERMS - 1 {
+                return None;
+            }
+            let (mut term, term_scale) = value.0.as_bigint_and_exponent();
+            if term_scale > scale {
+                sum *= BigInt::from(10).pow((term_scale - scale) as u32);
+                scale = term_scale;
+            } else if term_scale < scale {
+                term *= BigInt::from(10).pow((scale - term_scale) as u32);
+            }
+            sum += term;
+        }
+
+        // Rebuild from only the retained digits so cancellation never leaves
+        // an oversized accumulator allocation in a queued measurement.
+        let (sign, digits) = sum.to_radix_be(10);
+        let (kept, excess) = digits.split_at(digits.len().min(MAX_DIGITS));
+        scale -= excess.len() as i64;
+        if scale.unsigned_abs() > MAX_SCALE || excess.iter().any(|&digit| digit != 0) {
+            return None;
+        }
+        Some(Self(BigDecimal::new(
+            BigInt::from_radix_be(sign, kept, 10)?,
+            scale,
+        )))
     }
 
     /// Round only to check range. The actual wire value remains decimal.

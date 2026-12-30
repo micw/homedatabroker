@@ -129,6 +129,80 @@ fn decimal_limits_are_independent_of_the_destination() {
 }
 
 #[test]
+fn checked_sum_limits_terms_and_preserves_decimal_scale() {
+    assert_eq!(Value::checked_sum([]).unwrap().to_string(), "0");
+    let unit = "0.01".parse::<Value>().unwrap();
+    assert_eq!(
+        Value::checked_sum([&unit; 256]).unwrap().to_string(),
+        "2.56"
+    );
+    assert!(Value::checked_sum([&unit; 257]).is_none());
+
+    for (terms, expected) in [
+        (["0.1", "0.2", "0.0000"], "0.3000"),
+        (["-0.10", "-0.2", "0.300"], "0.000"),
+        (
+            ["-18446744073709551616.01", "1", "-0.090"],
+            "-18446744073709551615.100",
+        ),
+    ] {
+        let values = terms.map(|text| text.parse::<Value>().unwrap());
+        assert_eq!(Value::checked_sum(&values).unwrap().to_string(), expected);
+    }
+}
+
+#[test]
+fn checked_sum_allows_cancellation_across_the_full_scale_gap() {
+    let [large, small, negative] =
+        ["1e1024", "-1e-1024", "-1e1024"].map(|s| s.parse::<Value>().unwrap());
+    assert!(Value::checked_sum([&large, &small]).is_none());
+    for terms in [
+        [&large, &small, &negative],
+        [&small, &negative, &large],
+        [&large, &negative, &small],
+    ] {
+        assert_eq!(
+            Value::checked_sum(terms).unwrap().to_string(),
+            small.to_string()
+        );
+    }
+}
+
+#[test]
+fn checked_sum_drops_only_the_zeros_needed_to_fit() {
+    let nines = "9".repeat(256).parse::<Value>().unwrap();
+    let one = Value::from(1_i64);
+    assert!(Value::checked_sum([&nines, &one, &one]).is_none());
+    assert_eq!(
+        Value::checked_sum([&nines, &one]).unwrap().to_string(),
+        format!("1{}", "0".repeat(256))
+    );
+
+    let integer = format!("-{}", "9".repeat(254)).parse::<Value>().unwrap();
+    let zero = "0e-1024".parse::<Value>().unwrap();
+    assert_eq!(
+        Value::checked_sum([&zero, &integer]).unwrap().to_string(),
+        format!("{integer}.00")
+    );
+}
+
+#[test]
+fn checked_sum_cannot_trade_coefficient_digits_for_excess_scale() {
+    let mut value = format!("{}e1024", "9".repeat(250))
+        .parse::<Value>()
+        .unwrap();
+    // Reach exactly 256 digits at scale -1024, beyond the text input limit.
+    for _ in 0..6 {
+        value = Value::checked_sum([&value; 10]).unwrap();
+    }
+    assert_eq!(
+        value.to_string(),
+        format!("{}{}", "9".repeat(250), "0".repeat(1030))
+    );
+    assert!(Value::checked_sum([&value; 10]).is_none());
+}
+
+#[test]
 fn shortest_float_conversion_is_at_the_original_width() {
     assert_eq!(Value::from_f32(21.3).unwrap().to_string(), "21.3");
     assert_eq!(Value::from_f64(21.3).unwrap().to_string(), "21.3");
