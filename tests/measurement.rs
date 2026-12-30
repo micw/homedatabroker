@@ -43,6 +43,19 @@ fn decimal_equality_preserves_precision_without_source_type_tags() {
 }
 
 #[test]
+fn decimal_equality_handles_carry_across_coefficient_limbs() {
+    for sign in ["", "-"] {
+        let n = format!("{sign}7922816251633193472");
+        let a = n.parse::<Value>().unwrap();
+        let b = format!("{n}.0000000000").parse::<Value>().unwrap();
+        let c = format!("{n}.0000000001").parse::<Value>().unwrap();
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+        assert_ne!(a, c);
+    }
+}
+
+#[test]
 fn decimals_preserve_scale_and_large_counters_without_binary_rounding() {
     for (input, plain) in [
         ("+21.30", "21.30"),

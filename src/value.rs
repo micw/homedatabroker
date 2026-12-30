@@ -6,8 +6,16 @@ const MAX_TOKEN_BYTES: usize = 256;
 const MAX_SCALE: u64 = 1024;
 
 /// The private coefficient and scale cannot be mutated by a source or output.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct Value(BigDecimal);
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        // bigdecimal 0.4.11's Eq fast path can overflow a carry across limbs
+        // when scales differ. Ord uses checked scaling and a digit fallback.
+        self.0.cmp(&other.0).is_eq()
+    }
+}
 
 impl FromStr for Value {
     type Err = &'static str;
