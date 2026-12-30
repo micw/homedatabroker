@@ -1,21 +1,21 @@
 //! Synthetic measurements for the dummy test source. The runtime owns the timer.
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
+use super::schedule::Schedule;
 use crate::measurement::{Measurement, MeasurementBatch, MetricKey, MetricName, SourceId, Value};
 use crate::{Component, Dummy};
 
 pub(crate) struct Generator {
     source: Component<Dummy>,
-    first: i128,
-    step: i128,
+    schedule: Schedule,
     state: u64,
 }
 
 impl Generator {
     pub(crate) fn new(source: Component<Dummy>) -> Result<Self, &'static str> {
-        let (first, step) = schedule(&source.config.cron).ok_or(
-            "unsupported dummy cron: expected *, */1 through */60 or 0 through 59 followed by * * * * *",
+        let schedule = Schedule::parse(&source.config.cron).ok_or(
+            "unsupported dummy cron: expected *, n, */step or n/step followed by * * * * * (n: 0-59, step: 1-60)",
         )?;
         for metric in &source.config.metrics {
             let width = metric.max_value - metric.min_value;
@@ -25,22 +25,13 @@ impl Generator {
         }
         Ok(Self {
             source,
-            first,
-            step,
+            schedule,
             state: 1,
         })
     }
 
     pub(crate) fn delay(&self, now: SystemTime) -> Duration {
-        const SECOND: i128 = 1_000_000_000;
-        let nanos = match now.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_nanos() as i128,
-            Err(e) => -(e.duration().as_nanos() as i128),
-        };
-        // Steps restart at the minute boundary, even when the step doesn't divide 60.
-        let elapsed = (nanos - self.first * SECOND).rem_euclid(60 * SECOND);
-        let next = ((elapsed / SECOND / self.step + 1) * self.step).min(60);
-        Duration::from_nanos((next * SECOND - elapsed) as u64)
+        self.schedule.delay(now)
     }
 
     pub(crate) fn sample(
@@ -75,30 +66,10 @@ impl Generator {
     }
 }
 
-// A fixed second is a once-per-minute schedule with an offset.
-fn schedule(cron: &str) -> Option<(i128, i128)> {
-    let mut fields = cron.split_ascii_whitespace();
-    let seconds = fields.next()?;
-    if !fields.eq(["*"; 5]) {
-        return None;
-    }
-    if seconds == "*" {
-        return Some((0, 1));
-    }
-    let step = seconds.strip_prefix("*/");
-    let digits = step.unwrap_or(seconds);
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match (step, digits.parse().ok()?) {
-        (Some(_), n @ 1..=60) => Some((0, n)),
-        (None, n @ 0..=59) => Some((n, 60)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use super::*;
     use crate::DummyMetric;
 
@@ -123,6 +94,7 @@ mod tests {
             ("*", 500, 500),
             ("*/7", 56_000, 4_000),
             ("*/7", 60_000, 7_000),
+            ("14/15", 14_000, 15_000),
             ("59", 59_000, 60_000),
             ("0", 59_999, 1),
         ] {

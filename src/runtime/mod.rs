@@ -5,6 +5,7 @@ pub(crate) mod metrics;
 mod pipeline;
 mod probes;
 pub mod queue;
+pub(crate) mod schedule;
 
 pub use pipeline::{run, run_with_probes};
 
