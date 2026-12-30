@@ -47,7 +47,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     tasks.source(|worker| {
         run(source, worker, move |batch| {
-            tx.try_send(batch.measurements[0].value)
+            tx.try_send(batch.measurements[0].value.clone())
                 .map_err(|_| "unexpected publish")
         })
     });
@@ -56,14 +56,14 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         let (mut first, id) = peer(&listener).await;
         assert!(health.probes().ready);
         first.write_all(&publish).await.unwrap();
-        assert_eq!(rx.recv().await, Some(Value::Integer(7)));
+        assert_eq!(rx.recv().await, Some(Value::from(7_i64)));
         first.write_all(&[0x90, 4, 0, id, 1, 0x80]).await.unwrap();
         assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
         skip(1).await;
         let (mut second, id) = peer(&listener).await;
         second.write_all(&[0x90, 4, 0, id, 2, 1]).await.unwrap();
         second.write_all(&publish).await.unwrap();
-        assert_eq!(rx.recv().await, Some(Value::Integer(7)));
+        assert_eq!(rx.recv().await, Some(Value::from(7_i64)));
         for _ in 0..4 {
             skip(11).await;
             assert_eq!(second.read_u16().await.unwrap(), 0xc000);
@@ -75,7 +75,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         // A previous connection's complete grant cannot outlive that socket.
         skip(4).await;
         third.write_all(&publish).await.unwrap();
-        assert_eq!(rx.recv().await, Some(Value::Integer(7)));
+        assert_eq!(rx.recv().await, Some(Value::from(7_i64)));
         skip(2).await;
         assert_eq!(third.read(&mut [0]).await.unwrap(), 0);
         assert!(health.probes().ready);
@@ -193,27 +193,24 @@ fn raw_numeric_boundaries_and_errors() {
     let c = config("- topics: [meter]\n  metric: power");
     let parse = |text: &str| {
         c.acquisition("solar", &Publish::new("meter", QoS::AtMostOnce, text))
-            .map(|b| b.measurements[0].value)
+            .map(|b| b.measurements[0].value.clone())
     };
-    assert_eq!(
-        parse("-9223372036854775808"),
-        Some(Value::Integer(i64::MIN))
-    );
-    assert_eq!(
-        parse("18446744073709551615"),
-        Some(Value::Unsigned(u64::MAX))
-    );
-    assert_eq!(parse("1.25e2"), Some(Value::Float(125.0)));
-    assert_eq!(parse("0"), Some(Value::Integer(0)));
+    assert_eq!(parse("-9223372036854775808"), Some(Value::from(i64::MIN)));
+    assert_eq!(parse("18446744073709551615"), Some(Value::from(u64::MAX)));
+    assert_eq!(parse("1.25e2"), Some("125.0".parse::<Value>().unwrap()));
+    assert_eq!(parse("0"), Some(Value::from(0_i64)));
     for text in [
         "18446744073709551616",
         "-9223372036854775809",
-        "NaN",
-        "inf",
-        "1e999",
-        "",
-        "bad",
+        "9007199254740993.0100",
     ] {
+        assert_eq!(parse(text).unwrap().to_string(), text);
+    }
+    assert_eq!(
+        parse("1e999").unwrap().to_string(),
+        format!("1{}", "0".repeat(999))
+    );
+    for text in ["NaN", "inf", "1e1025", "", "bad"] {
         assert_eq!(parse(text), None);
     }
     assert_eq!(parse(&"0".repeat(MAX_FIELD + 1)), None);
@@ -240,7 +237,7 @@ fn overlapping_filters_preserve_mapping_order_identity_and_retention_policy() {
     assert_eq!(first.key.labels["channel"], "01");
     assert_eq!(first.key.labels["code"], "01");
     assert_eq!(first.key.labels["meter"], "WR17");
-    assert_eq!(first.value, Value::Float(427.5));
+    assert_eq!(first.value, "427.5".parse::<Value>().unwrap());
     assert_eq!(first.unit, None);
     assert_eq!(samples[1].timestamp, first.timestamp);
     assert_eq!(samples[1].key.name.0, "legacy.power");
@@ -257,13 +254,16 @@ fn json_preserves_sorted_dotted_paths_and_exact_numeric_boundaries() {
         "- topics: [meter]\n  extract: JSON\n  metric: prefix.$(JSON:KEY)\n  time: $(JSON:meta.Time)\n  labels: {field: $(JSON:KEY)}",
     );
     let parse = |text: &str| c.acquisition("socket", &Publish::new("meter", QoS::AtMostOnce, text));
-    let m = parse(r#"{"meta":{"Time":"2024-01-01T00:00:00.123Z"},"z":[0,{"x":"1.5e2"}],"a":18446744073709551615,"b":-9223372036854775808,"bad":[null,true,"NaN",1e999,18446744073709551616,-9223372036854775809]}"#).unwrap().measurements;
-    assert_eq!(m.len(), 4);
+    let m = parse(r#"{"meta":{"Time":"2024-01-01T00:00:00.123Z"},"z":[0,{"x":"1.5e2"}],"a":18446744073709551615,"b":-9223372036854775808,"bad":[null,true,"NaN",1e999,18446744073709551616,-9223372036854775809,1e1025]}"#).unwrap().measurements;
+    assert_eq!(m.len(), 7);
     for (sample, (key, value)) in m.iter().zip([
-        ("a", Value::Unsigned(u64::MAX)),
-        ("b", Value::Integer(i64::MIN)),
-        ("z.1", Value::Integer(0)),
-        ("z.2.x", Value::Float(150.0)),
+        ("a", Value::from(u64::MAX)),
+        ("b", Value::from(i64::MIN)),
+        ("bad.4", "1e999".parse().unwrap()),
+        ("bad.5", "18446744073709551616".parse().unwrap()),
+        ("bad.6", "-9223372036854775809".parse().unwrap()),
+        ("z.1", Value::from(0_i64)),
+        ("z.2.x", "150.0".parse::<Value>().unwrap()),
     ]) {
         assert_eq!(sample.key.name.0, format!("prefix.{key}"));
         assert_eq!(sample.key.labels["field"], key);
@@ -387,9 +387,9 @@ fn direct_and_iterated_entries_share_one_document_in_declaration_order() {
     assert_eq!(m[1].unit.as_deref(), Some("V"));
     assert_eq!(m[1].timestamp, m[0].timestamp + Duration::from_secs(1));
     assert_eq!(m[0].timestamp, m[3].timestamp);
-    assert_eq!(m[3].value, Value::Unsigned(u64::MAX));
+    assert_eq!(m[3].value, Value::from(u64::MAX));
     assert_eq!(m[5].key.labels["field"], "KEY");
-    assert_eq!(m[5].value, Value::Integer(0));
+    assert_eq!(m[5].value, Value::from(0_i64));
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn shorthand_and_list_use_the_same_defaults_and_evaluation() {
             .unwrap()
             .measurements;
         assert_eq!(m.len(), 1);
-        assert_eq!(m[0].value, Value::Float(1.5));
+        assert_eq!(m[0].value, "1.5".parse::<Value>().unwrap());
         assert!(input(r#"{"a":[null,7]}"#).is_none());
     }
     let c = config("- topics: [x]\n  metrics: [{name: a}, {name: b, value: '$(PAYLOAD)'}]");
@@ -413,7 +413,7 @@ fn shorthand_and_list_use_the_same_defaults_and_evaluation() {
         .unwrap()
         .measurements;
     assert_eq!(m.len(), 2);
-    assert!(m.iter().all(|s| s.value == Value::Integer(72)));
+    assert!(m.iter().all(|s| s.value == Value::from(72_i64)));
 }
 
 #[test]
@@ -501,7 +501,7 @@ fn explicit_heating_sized_lists_do_not_multiply_by_leaf_count() {
         for (i, sample) in batch.measurements.iter().enumerate() {
             assert_eq!(sample.key.labels["source"], index.to_string());
             assert_eq!(sample.key.labels["parameter"], format!("v{i}"));
-            assert_eq!(sample.value, Value::Integer(i as i64));
+            assert_eq!(sample.value, Value::from(i as i64));
         }
     }
 }

@@ -47,6 +47,7 @@ impl OpenMetrics {
             batch: self.batch,
             index: 0,
             last_report: None,
+            last_invalid: None,
             cooldown: None,
         })
     }
@@ -57,6 +58,7 @@ pub struct Output {
     batch: config::Batch,
     index: usize,
     last_report: Option<Instant>,
+    last_invalid: Option<Instant>,
     cooldown: Option<Instant>,
 }
 
@@ -65,6 +67,14 @@ struct Body {
     items: Vec<Pending>,
     text: String,
     samples: usize,
+}
+
+fn report_due(last: &mut Option<Instant>) -> bool {
+    if last.is_some_and(|time| time.elapsed() < Duration::from_secs(30)) {
+        return false;
+    }
+    *last = Some(Instant::now());
+    true
 }
 
 impl Output {
@@ -88,7 +98,7 @@ impl Output {
     }
 
     async fn collect(
-        &self,
+        &mut self,
         worker: &Worker,
         rx: &mut Receiver,
         next: &mut Option<Candidate>,
@@ -129,7 +139,7 @@ impl Output {
                         Ok(Some(item)) => item,
                     }
                 };
-                let Some(encoded) = Candidate::encode(item, self.batch.bytes()).await else {
+                let Some(encoded) = self.encode(item).await else {
                     continue;
                 };
                 encoded
@@ -202,14 +212,19 @@ impl Output {
         }
     }
 
+    fn report_invalid(&mut self, invalid: usize) {
+        if report_due(&mut self.last_invalid) {
+            notice(format!(
+                "WARN output[{}] HTTP invalid samples discarded in delivery: {invalid}",
+                self.index
+            ));
+        }
+    }
+
     fn report(&mut self, rx: &Receiver, failure: &Failure, started: Instant) {
-        if self
-            .last_report
-            .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
-        {
+        if !report_due(&mut self.last_report) {
             return;
         }
-        self.last_report = Some(Instant::now());
         let counts = rx.snapshot();
         let action = if failure.retry_after.is_some() {
             "retrying"

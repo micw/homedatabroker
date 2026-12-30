@@ -33,28 +33,149 @@ fn dots_do_not_change_unlabeled_series_boundaries() {
 }
 
 #[test]
-fn numeric_variants_preserve_precision_and_kind() {
-    use Value::{Float, Integer, Unsigned};
-    assert_ne!(Integer(i64::MIN), Integer(i64::MIN + 1));
-    assert_ne!(Integer(i64::MAX), Integer(i64::MAX - 1));
-    assert_ne!(Unsigned(u64::MAX), Unsigned(u64::MAX - 1));
-    assert_ne!(Float(0.5), Float(0.0));
-    assert_ne!(Integer(1), Unsigned(1));
-    assert_ne!(Integer(1), Float(1.0));
-    assert_ne!(Unsigned(1), Float(1.0));
+fn decimal_equality_preserves_precision_without_source_type_tags() {
+    assert_ne!(Value::from(i64::MIN), Value::from(i64::MIN + 1));
+    assert_ne!(Value::from(i64::MAX), Value::from(i64::MAX - 1));
+    assert_ne!(Value::from(u64::MAX), Value::from(u64::MAX - 1));
+    assert_ne!(Value::from_f32(0.5).unwrap(), Value::from(0_i64));
+    assert_eq!(Value::from(1_i64), Value::from(1_u64));
+    assert_eq!(Value::from(1_i64), "1.00".parse::<Value>().unwrap());
+}
+
+#[test]
+fn decimals_preserve_scale_and_large_counters_without_binary_rounding() {
+    for (input, plain) in [
+        ("+21.30", "21.30"),
+        ("-0.00", "0.00"),
+        ("0e3", "0"),
+        (".25", "0.25"),
+        (" 2. ", "2"),
+        ("1.2500E+2", "125.00"),
+        ("-1.2300e-2", "-0.012300"),
+        ("18446744073709551616.01", "18446744073709551616.01"),
+        (
+            "0.12345678901234567890123456789",
+            "0.12345678901234567890123456789",
+        ),
+    ] {
+        let value = input.parse::<Value>().unwrap();
+        assert_eq!(value.to_string(), plain);
+        assert_eq!(value.as_f64_text().as_deref(), Some(plain));
+    }
+    assert_eq!(Value::from_scaled_integer(29, -1).to_string(), "2.9");
+    assert_eq!(
+        Value::from_scaled_integer(1, i8::MIN).to_string(),
+        format!("0.{}1", "0".repeat(127))
+    );
+    assert_eq!(
+        Value::from_scaled_integer(i128::MIN, i8::MAX).to_string(),
+        format!("{}{}", i128::MIN, "0".repeat(127))
+    );
+}
+
+#[test]
+fn decimal_limits_are_independent_of_the_destination() {
+    for bad in [
+        "",
+        " ",
+        "e0",
+        ".",
+        "-.",
+        ".-1",
+        "1..1",
+        "1_2",
+        "--2",
+        "1e",
+        "0e+",
+        "1e1e1",
+        "1e-1.2",
+        "NaN",
+        "-inf",
+        "1e-1025",
+        "1.0e-1024",
+        "1e1025",
+        "0e-2147483648",
+        "1e1000000000",
+        "1e-9223372036854775808",
+    ] {
+        assert!(bad.parse::<Value>().is_err(), "{bad}");
+    }
+    let digits = "9".repeat(256);
+    assert_eq!(digits.parse::<Value>().unwrap().to_string(), digits);
+    assert!("9".repeat(257).parse::<Value>().is_err());
+    for (text, expected) in [
+        ("1e1024", format!("1{}", "0".repeat(1024))),
+        ("1e-1024", format!("0.{}1", "0".repeat(1023))),
+        ("1.0e1025", format!("1{}", "0".repeat(1025))),
+    ] {
+        let v = text.parse::<Value>().unwrap();
+        assert_eq!(v.to_string(), expected);
+        assert!(v.as_f64_text().is_none());
+    }
+    assert!("0e-1024".parse::<Value>().unwrap().as_f64_text().is_some());
+}
+
+#[test]
+fn shortest_float_conversion_is_at_the_original_width() {
+    assert_eq!(Value::from_f32(21.3).unwrap().to_string(), "21.3");
+    assert_eq!(Value::from_f64(21.3).unwrap().to_string(), "21.3");
+    assert_ne!(
+        Value::from_f32(21.3).unwrap(),
+        Value::from_f64(f64::from(21.3_f32)).unwrap()
+    );
+    for v in [
+        f32::MIN,
+        f32::MAX,
+        f32::MIN_POSITIVE,
+        f32::from_bits(1),
+        -0.0,
+        0.1,
+    ] {
+        assert_eq!(
+            Value::from_f32(v)
+                .unwrap()
+                .to_string()
+                .parse::<f32>()
+                .unwrap(),
+            v
+        );
+    }
+    for v in [
+        f64::MIN,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        f64::from_bits(1),
+        -0.0,
+        0.1,
+        0.1 + 0.2,
+    ] {
+        assert_eq!(
+            Value::from_f64(v)
+                .unwrap()
+                .as_f64_text()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap(),
+            v
+        );
+    }
+    for v in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert!(Value::from_f64(v).is_err());
+        assert!(Value::from_f32(v as f32).is_err());
+    }
 }
 
 #[test]
 fn acquisition_keeps_repeated_series_in_input_order_not_device_time_order() {
     let first = Measurement {
         key: key("East", "power", &[]),
-        value: Value::Integer(500),
+        value: Value::from(500_i64),
         unit: Some("W".into()),
         timestamp: UNIX_EPOCH + Duration::from_secs(10),
     };
     let second = Measurement {
         key: first.key.clone(),
-        value: Value::Float(0.5),
+        value: Value::from_f64(0.5).unwrap(),
         unit: Some("kW".into()),
         timestamp: UNIX_EPOCH,
     };
@@ -72,7 +193,7 @@ fn acquisition_keeps_repeated_series_in_input_order_not_device_time_order() {
 fn stale_retains_real_zero_and_is_not_unavailable() {
     let zero = Measurement {
         key: key("East", "power", &[]),
-        value: Value::Integer(0),
+        value: Value::from(0_i64),
         unit: None,
         timestamp: UNIX_EPOCH,
     };

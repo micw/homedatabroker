@@ -123,7 +123,7 @@ class Sml(unittest.TestCase):
         self.assertTrue(start <= stamp <= int(time()), stamp)
         self.assertEqual(body, (
             f'power{{obis="1-0:16.7.0*255"}} -12.5 {stamp}\n'
-            f'energy{{obis="1-0:1.8.0*255"}} 9007199254740993 {stamp}\n'
+            f'energy{{obis="1-0:1.8.0*255"}} 9007199254740993.0 {stamp}\n'
             f'other{{obis="1-0:200.7.3*255"}} 42 {stamp}\n'
         ).encode())
         diagnostics = loop.app_log.read_text().lower()

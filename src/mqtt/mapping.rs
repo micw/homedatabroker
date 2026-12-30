@@ -87,11 +87,7 @@ impl Template {
     }
 
     fn is_bare_value(&self) -> bool {
-        let mut parts = self
-            .0
-            .iter()
-            .filter(|p| !matches!(p, Part::Literal(s) if s.trim().is_empty()));
-        matches!((parts.next(), parts.next()), (Some(Part::Value), None))
+        matches!(self.0.as_ref(), [Part::Value])
     }
 
     fn literal(&self, extract: Extract) -> Option<String> {
@@ -113,6 +109,7 @@ impl Template {
     fn render(&self, input: &Input<'_>) -> Option<String> {
         let mut out = String::new();
         for part in self.0.iter() {
+            let decimal;
             let next = match part {
                 Part::Literal(s) => s.as_str(),
                 // A parent matched by `meter/#` has no second level. The Java
@@ -120,7 +117,10 @@ impl Template {
                 Part::Topic(i) => input.levels.get(*i).copied().unwrap_or(""),
                 Part::Key | Part::LegacyKey => input.entry?.0,
                 Part::Value => match input.reading {
-                    Some(r) => &r.value,
+                    Some(r) => {
+                        decimal = r.value.to_string();
+                        &decimal
+                    }
                     None => input.entry?.1,
                 },
                 Part::Unit => input.reading.map_or("", |r| r.unit.as_str()),
@@ -179,22 +179,6 @@ impl Config for LabelTemplates {
             }
         }
         Some(Self(entries))
-    }
-}
-
-pub(super) fn number(text: &str) -> Option<Value> {
-    let text = text.trim();
-    if text.contains(['.', 'e', 'E']) {
-        text.parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite())
-            .map(Value::Float)
-    } else {
-        // Never round an overflowing integer through f64.
-        text.parse()
-            .map(Value::Integer)
-            .or_else(|_| text.parse().map(Value::Unsigned))
-            .ok()
     }
 }
 
@@ -280,7 +264,7 @@ impl MetricConfig {
         if self
             .value
             .literal(cfg.extract)
-            .is_some_and(|s| number(&s).is_none())
+            .is_some_and(|s| s.parse::<Value>().is_err())
         {
             at.value.error(errors, "expected a finite MQTT value");
         }
@@ -361,20 +345,10 @@ impl Metric {
         input: &Input<'_>,
         timestamp: SystemTime,
     ) -> Option<Measurement> {
-        let rendered = self.value.render(input)?;
-        // SML's decimal exponent can leave an integral counter with trailing
-        // fractional zeros. Keep the original text for labels, not f64 rounding.
-        let numeric = match rendered.trim().split_once('.') {
-            Some((whole, fraction))
-                if input.reading.is_some()
-                    && self.value.is_bare_value()
-                    && fraction.bytes().all(|b| b == b'0') =>
-            {
-                whole
-            }
-            _ => &rendered,
+        let value = match input.reading {
+            Some(r) if self.value.is_bare_value() => r.value.clone(),
+            _ => self.value.render(input)?.parse().ok()?,
         };
-        let value = number(numeric)?;
         let metric = self.metric.render(input)?;
         if metric.trim().is_empty() {
             return None;

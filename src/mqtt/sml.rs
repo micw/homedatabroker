@@ -1,12 +1,13 @@
 use super::MAX_PACKET;
-use sml_kit::{Body, Decoder, Messages, ParseOptions, Quantity, Unit};
+use crate::measurement::Value;
+use sml_kit::{Body, Decoder, Messages, ParseOptions, Unit};
 
 const MAX_READINGS: usize = 256;
 
 pub(super) struct Reading {
     pub(super) name: String,
     pub(super) obis: String,
-    pub(super) value: String,
+    pub(super) value: Value,
     pub(super) unit: String,
 }
 
@@ -68,9 +69,7 @@ fn readings(frame: &[u8]) -> Option<Vec<Reading>> {
             let Some(name) = reading_name(&obis) else {
                 continue;
             };
-            let Some(value) = decimal(quantity) else {
-                continue;
-            };
+            let value = Value::from_scaled_integer(quantity.mantissa, quantity.exponent);
             if result.len() == MAX_READINGS {
                 return None;
             }
@@ -83,23 +82,6 @@ fn readings(frame: &[u8]) -> Option<Vec<Reading>> {
         }
     }
     Some(result)
-}
-
-fn decimal(mut quantity: Quantity) -> Option<String> {
-    if quantity.exponent <= 0 {
-        // Display inserts the decimal point without going through a float.
-        quantity.unit = None;
-        return Some(quantity.to_string());
-    }
-    // A positive scaler still denotes an integer. Don't round an overflow via
-    // scientific notation, even if a template would append a decimal point.
-    if quantity.mantissa == 0 {
-        return Some("0".into());
-    }
-    let integer = quantity.to_scale(0)?;
-    (i128::from(i64::MIN)..=i128::from(u64::MAX))
-        .contains(&integer)
-        .then(|| integer.to_string())
 }
 
 // Java SMLDecoder metadata exclusions and ObisNameMap, including the MQTT fallback.

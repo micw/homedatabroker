@@ -37,7 +37,7 @@ fn batch(n: usize) -> MeasurementBatch {
                     name: MetricName("p".into()),
                     labels: Default::default()
                 },
-                value: Value::Integer(1),
+                value: Value::from(1_i64),
                 unit: Some("W".into()),
                 timestamp: UNIX_EPOCH + Duration::from_millis(1999),
             };
@@ -94,12 +94,12 @@ fn old_yaml_defaults_partial_overrides_and_marked_errors() {
 async fn invalid_siblings_do_not_hide_valid_history() {
     let mut input = batch(6);
     let m = &mut input.measurements;
-    m[0].value = Value::Integer(i64::MIN);
-    m[1].value = Value::Float(f64::NAN);
-    m[2].value = Value::Unsigned(u64::MAX);
+    m[0].value = Value::from(i64::MIN);
+    m[1].value = "1e309".parse().unwrap();
+    m[2].value = Value::from(u64::MAX);
     m[3].key.labels.insert("x\ny".into(), "test".into());
     m[4].key.name.0 = "p x".into();
-    m[5].value = Value::Float(1.0000000000000002);
+    m[5].value = "1.0000000000000002".parse().unwrap();
     m[5].timestamp = UNIX_EPOCH - Duration::from_millis(1);
     m[5].key.labels = [
         ("meter".into(), "a\n\"\\µ".into()),
@@ -110,7 +110,8 @@ async fn invalid_siblings_do_not_hide_valid_history() {
     .into();
     let (tx, mut rx, stats) = queue::channel(10, 100000).unwrap();
     tx.try_send(input).unwrap();
-    let c = Candidate::encode(rx.recv().await.unwrap(), 1024)
+    let c = output("maxBytes: 1024B")
+        .encode(rx.recv().await.unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -125,10 +126,72 @@ async fn invalid_siblings_do_not_hide_valid_history() {
     assert_eq!(stats.snapshot().in_flight_samples, 3);
 }
 
+#[tokio::test]
+async fn decimal_range_is_checked_before_writing_any_part_of_a_line() {
+    let values = [
+        "1e999",
+        "-12345678901234567890.123400",
+        "-1.7976931348623159e308",
+        "1.7976931348623157e308",
+        "-2e-324",
+        "-5e-324",
+        "1e-999",
+        "0.0000",
+    ];
+    let mut input = batch(values.len());
+    for (i, (sample, value)) in input.measurements.iter_mut().zip(values).enumerate() {
+        sample.value = value.parse().unwrap();
+        if i % 2 == 0 {
+            sample
+                .key
+                .labels
+                .insert("private".into(), "must-not-appear".into());
+        }
+    }
+    let (tx, mut rx, stats) = queue::channel(10, 100000).unwrap();
+    tx.try_send(input).unwrap();
+    let c = output("").encode(rx.recv().await.unwrap()).await.unwrap();
+    assert_eq!(
+        c.body,
+        format!(
+            "p -12345678901234567890.123400 1\np 17976931348623157{} 1\np -0.{}5 1\np 0.0000 1\n",
+            "0".repeat(292),
+            "0".repeat(323)
+        )
+    );
+    assert_eq!(c.samples, 4);
+    c.item.complete();
+    let counts = stats.snapshot();
+    assert_eq!((counts.invalid_samples, counts.accepted_samples), (4, 4));
+    assert_eq!(counts.pending_bytes, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_only_and_oversize_deliveries_count_losses_even_when_warnings_are_limited() {
+    let mut out = output("maxBytes: 6B");
+    let (tx, mut rx, stats) = queue::channel(10, 100000).unwrap();
+    let start = Instant::now();
+    for (elapsed, size, last_warning) in [(0, 1, 0), (29, 3, 0), (1, 1, 30)] {
+        advance(Duration::from_secs(elapsed)).await;
+        let mut input = batch(size);
+        input.measurements[size - 1].value = "1e309".parse().unwrap();
+        tx.try_send(input).unwrap();
+        assert!(out.encode(rx.recv().await.unwrap()).await.is_none());
+        assert_eq!(
+            out.last_invalid,
+            Some(start + Duration::from_secs(last_warning))
+        );
+    }
+    let counts = stats.snapshot();
+    assert_eq!((counts.invalid_samples, counts.oversize_samples), (3, 2));
+    assert_eq!((counts.unsent_samples, counts.pending_bytes), (0, 0));
+    assert_eq!(out.last_report, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn five_deliveries_share_the_first_enqueue_deadline() {
     let worker = Health::default().register();
-    let out = output("");
+    let mut out = output("");
     let (tx, mut rx, _) = queue::channel(10, 100000).unwrap();
     let start = Instant::now();
     tx.try_send(batch(16)).unwrap();
@@ -145,7 +208,7 @@ async fn five_deliveries_share_the_first_enqueue_deadline() {
 #[tokio::test(start_paused = true)]
 async fn lookahead_keeps_its_charge_and_whole_deliveries_are_indivisible() {
     let worker = Health::default().register();
-    let out = output("maxSamples: 3, maxBytes: 24");
+    let mut out = output("maxSamples: 3, maxBytes: 24");
     let (tx, mut rx, stats) = queue::channel(10, 100000).unwrap();
     let mut next = None;
     for size in [2, 2, 4, 5, 1, 1] {
@@ -167,7 +230,7 @@ async fn lookahead_keeps_its_charge_and_whole_deliveries_are_indivisible() {
 #[tokio::test(start_paused = true)]
 async fn byte_target_full_budget_and_eof_flush_without_waiting() {
     let worker = Health::default().register();
-    let out = output("maxBytes: 12B");
+    let mut out = output("maxBytes: 12B");
     let (tx, mut rx, _) = queue::channel(3, 100000).unwrap();
     let start = Instant::now();
     tx.try_send(batch(2)).unwrap();
@@ -209,7 +272,7 @@ async fn lost_response_retry_after_and_terminal_status_preserve_history() {
     let (tx, rx, stats) = queue::channel(10, 100000).unwrap();
     tx.try_send(batch(1)).unwrap();
     let mut later = batch(1);
-    later.measurements[0].value = Value::Integer(2);
+    later.measurements[0].value = Value::from(2_i64);
     tx.try_send(later).unwrap();
     drop(tx);
     let worker = tokio::spawn(out.run(Health::default().register(), rx));

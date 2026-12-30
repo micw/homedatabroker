@@ -5,6 +5,7 @@ pub mod measurement;
 pub mod mqtt;
 pub mod routing;
 pub mod runtime;
+mod value;
 
 /// Apache StringUtils.isBlank uses Java Character.isWhitespace, not Unicode White_Space.
 fn java_blank(text: &str) -> bool {

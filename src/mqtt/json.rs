@@ -158,6 +158,6 @@ impl Fields {
         self.0
             .iter()
             .filter_map(|(key, value)| Some((key.as_str(), value.as_deref()?)))
-            .filter(|(_, value)| super::mapping::number(value).is_some())
+            .filter(|(_, value)| value.parse::<crate::measurement::Value>().is_ok())
     }
 }

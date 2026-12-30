@@ -18,7 +18,9 @@ bytes = "1"
 # ADR 0006: MQTT 3.1.1, Rustls system roots and random client identifiers.
 rumqttc = { package = "rumqttc-v4-next", version = "=0.35.0", default-features = false, features = ["use-rustls-ring"] }
 getrandom = "0.3"
-# Keep input numbers as text until the MQTT mapper checks integer bounds.
+# ADR 0010: preserve decimal input and SML scale until output conversion.
+bigdecimal = "=0.4.11"
+# Keep input numbers as text until the MQTT mapper checks decimal bounds.
 serde_json = { version = "1", features = ["raw_value"] }
 # ADR 0009: pure Rust, bounded SML transport and message parsing.
 sml-kit = { version = "=0.1.2", default-features = false }

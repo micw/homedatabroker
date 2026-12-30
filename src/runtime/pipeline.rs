@@ -1,10 +1,6 @@
 //! First runnable slice: scheduled test measurements to serial console workers.
 use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, queue};
-use crate::{
-    Plan,
-    measurement::{MeasurementBatch, Value},
-    routing::Router,
-};
+use crate::{Plan, measurement::MeasurementBatch, routing::Router};
 use std::{
     collections::HashMap,
     future::Future,
@@ -244,7 +240,7 @@ async fn produce(
                 break;
             }
         }
-        let batch = source.sample(SystemTime::now(), std::time::Instant::now());
+        let batch = source.sample(SystemTime::now(), std::time::Instant::now())?;
         dispatch(&outputs, router.route(&batch))?;
     }
 }
@@ -276,11 +272,7 @@ fn format_batch(batch: &MeasurementBatch) -> Result<Vec<u8>, &'static str> {
         let timestamp = jiff::Timestamp::try_from(m.timestamp)
             .map_err(|_| "invalid console timestamp")?
             .to_zoned_datetime(jiff::tz::TimeZone::system());
-        let value = match m.value {
-            Value::Float(x) => x.to_string(),
-            Value::Integer(x) => x.to_string(),
-            Value::Unsigned(x) => x.to_string(),
-        };
+        let value = &m.value;
         writeln!(
             text,
             "{} {}.{} = {value} {}",

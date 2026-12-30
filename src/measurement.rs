@@ -20,13 +20,8 @@ pub struct MetricKey {
     pub labels: Labels,
 }
 
-/// Preserve counters at native precision. Absence is not a numeric sentinel.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Value {
-    Integer(i64),
-    Unsigned(u64),
-    Float(f64),
-}
+/// Bounded, exact decimal observations. Absence is not a numeric sentinel.
+pub use crate::value::Value;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Measurement {

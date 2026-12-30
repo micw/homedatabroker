@@ -225,9 +225,7 @@ class Solar(unittest.TestCase):
     def test_sockets_auto(self):
         self.check_sockets(auto=True)
 
-    def check_sockets(self, *, auto):
-        import json
-        from datetime import datetime
+    def launch_sockets(self, *, auto=False, console=False):
         import yaml
 
         cfg = yaml.safe_load(Path("tests/fixtures/sockets.yaml").read_text())
@@ -242,6 +240,10 @@ class Solar(unittest.TestCase):
                 {"source": "sockets.ENERGY.Power", "name": "power"},
                 {"source": "sockets.ENERGY.Voltage", "name": "voltage"},
             ]
+        if console:
+            cfg["outputs"].append({
+                "id": "debug", "type": "console", "metrics": [{"source": "sockets.plug.totalEnergy"}],
+            })
         source.update(mqttHost=HOST, mqttPort=self.port)
         output.update(url=f"http://{HOST}:{self.server.server_port}{MIRROR}", batch={"maxSamples": 1})
         self.yaml.write_text(yaml.safe_dump(cfg, sort_keys=False))
@@ -255,6 +257,39 @@ class Solar(unittest.TestCase):
 
         def send(payload):
             self.publish("steckdose/01/SENSOR", payload, prefix="", qos=1)
+
+        return send
+
+    def test_exact_decimals(self):
+        send = self.launch_sockets(console=True)
+        # Literal JSON numbers: never round through Python floats on either side.
+        send('{"Time":"2024-01-01T00:00:00Z","ENERGY":'
+             '{"Power":9007199254740993.12500,"Total":1e1024,"Voltage":0.000}}')
+        send('{"Time":"2024-01-01T00:00:01Z","ENERGY":'
+             '{"Power":-1.2300e-2,"Total":1e-1024,"Voltage":5e-324}}')
+        self.until(lambda: self.counts()[MIRROR] >= 2, "valid decimal siblings")
+        self.app.terminate()
+        self.assertEqual(self.app.wait(timeout=3), 0)
+        labels = '{meter="01",type="steckdose"}'
+        self.assertEqual([body.decode() for _, _, body in self.server.posts[MIRROR]], [
+            f"power{labels} 9007199254740993.12500 1704067200\n"
+            f"voltage{labels} 0.000 1704067200\n",
+            f"power{labels} -0.012300 1704067201\n"
+            f"voltage{labels} 0.{'0' * 323}5 1704067201\n",
+        ])
+        log = self.app_log.read_text()
+        self.assertEqual(log.count("WARN output[0] HTTP invalid"), 1)
+        self.assertRegex(log, r"\binvalid_samples=2\b")
+        console = [line for line in log.splitlines() if "sockets.plug.totalEnergy" in line]
+        self.assertEqual(len(console), 2)
+        self.assertIn("1" + "0" * 1024, console[0])
+        self.assertIn("0." + "0" * 1023 + "1", console[1])
+
+    def check_sockets(self, *, auto):
+        import json
+        from datetime import datetime
+
+        send = self.launch_sockets(auto=auto)
 
         def body(stamp, total=True):
             labels = '{meter="01",type="steckdose"}'
@@ -355,10 +390,7 @@ class Solar(unittest.TestCase):
             self.assertEqual(body.count(b"\n"), 1)
             series, number, stamp = body[:-1].decode().split(" ")
             self.assertEqual(series, f'{name}{{channel="{channel}",meter="{meter}",type="solar"}}')
-            if name == "yieldtotal":
-                self.assertEqual(number, str(value))  # Not representable as f64.
-            else:
-                self.assertEqual(float(number), value)
+            self.assertEqual(number, str(value))
             self.assertTrue(start <= int(stamp) <= int(time()), stamp)
         diagnostics = self.app_log.read_text()
         for secret in ("synthetic-secret", AUTH.split()[1], "not-a-number", PRIMARY):

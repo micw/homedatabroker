@@ -46,7 +46,7 @@ fn signed_power_exact_counter_and_obis_fallback_in_wire_order() {
                 (
                     r.name.as_str(),
                     r.obis.as_str(),
-                    r.value.as_str(),
+                    r.value.to_string(),
                     r.unit.as_str(),
                 )
             })
@@ -54,14 +54,14 @@ fn signed_power_exact_counter_and_obis_fallback_in_wire_order() {
         assert_eq!(
             fields,
             [
-                ("powerTotal", "1-0:16.7.0*255", "-12.30", "WATT"),
+                ("powerTotal", "1-0:16.7.0*255", "-12.30".to_owned(), "WATT"),
                 (
                     "energyImportTotal",
                     "1-0:1.8.0*255",
-                    "18446744073709551615",
+                    "18446744073709551615".to_owned(),
                     "WATT_HOUR"
                 ),
-                ("1-2:3.4.5*6", "1-2:3.4.5*6", "-1230", ""),
+                ("1-2:3.4.5*6", "1-2:3.4.5*6", "-1230".to_owned(), ""),
             ]
         );
     }
@@ -92,9 +92,10 @@ fn subscription_defaults_preserve_units_order_and_binary_data() {
         .unwrap();
     let m = batch.measurements;
     assert_eq!(m.len(), 4);
-    assert!(m.iter().all(
-        |r| r.timestamp == m[0].timestamp && r.value == crate::measurement::Value::Float(-12.3)
-    ));
+    assert!(
+        m.iter()
+            .all(|r| r.timestamp == m[0].timestamp && r.value.to_string() == "-12.30")
+    );
     assert_eq!(m[0].key.name.0, "grid.powerTotal");
     assert_eq!(m[1].unit.as_deref(), Some("WATT"));
     assert_eq!(m[1].key.labels["id"], "01");
@@ -149,11 +150,11 @@ fn negative_scalers_preserve_integral_measurements_without_changing_label_text()
             .acquisition("s", &Publish::new("meter", QoS::AtMostOnce, data))
             .unwrap()
             .measurements;
-        assert_eq!(entries[0].value, Value::Integer(9_007_199_254_740_993));
+        assert_eq!(entries[0].value, Value::from(9_007_199_254_740_993_i64));
         assert_eq!(entries[0].key.labels["text"], "9007199254740993.0");
-        assert_eq!(entries[1].value, Value::Integer(-9_007_199_254_740_993));
+        assert_eq!(entries[1].value, Value::from(-9_007_199_254_740_993_i64));
         assert_eq!(entries[1].key.labels["text"], "-9007199254740993.00");
-        assert_eq!(entries[2].value, Value::Float(-12.3));
+        assert_eq!(entries[2].value, "-12.30".parse::<Value>().unwrap());
     }
 }
 
@@ -178,9 +179,9 @@ fn a_coincident_literal_or_topic_is_not_a_scaled_reading() {
         .unwrap()
         .measurements;
     assert_eq!(m.len(), 6);
-    assert!(m[..4].iter().all(|r| r.value == Value::Float(1.0)));
-    assert_eq!(m[4].value, Value::Integer(1));
-    assert_eq!(m[5].value, Value::Float(-12.3));
+    assert!(m[..4].iter().all(|r| r.value.to_string() == "1.0"));
+    assert_eq!(m[4].value.to_string(), "1.0");
+    assert_eq!(m[5].value, "-12.30".parse::<Value>().unwrap());
 }
 
 #[test]
@@ -194,8 +195,18 @@ fn integer_scaling_never_wraps_or_rounds_an_overflow() {
         ListEntry::number(Obis::POWER, Unit::W, -3, -1),
     ]));
     let rows = decode(&wire, false).unwrap();
-    let values: Vec<_> = rows.iter().map(|r| r.value.as_str()).collect();
-    assert_eq!(values, ["0", "10000000000000000000", "-0.001"]);
+    let values: Vec<_> = rows.iter().map(|r| r.value.to_string()).collect();
+    assert_eq!(
+        values,
+        [
+            "184467440737095516150".to_owned(),
+            "-92233720368547758080".to_owned(),
+            format!("1{}", "0".repeat(127)),
+            "0".to_owned(),
+            "10000000000000000000".to_owned(),
+            "-0.001".to_owned()
+        ]
+    );
 }
 
 #[test]

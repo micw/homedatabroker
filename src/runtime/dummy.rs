@@ -47,7 +47,7 @@ impl Generator {
         &mut self,
         timestamp: SystemTime,
         received_at: Instant,
-    ) -> MeasurementBatch {
+    ) -> Result<MeasurementBatch, &'static str> {
         let mut measurements = Vec::with_capacity(self.source.config.metrics.len());
         for metric in &self.source.config.metrics {
             // Deterministic xorshift64 for test data only. Use 53 bits for a fraction below one.
@@ -63,15 +63,15 @@ impl Generator {
                     labels: Default::default(),
                 },
                 // Rounding can otherwise produce the excluded upper endpoint.
-                value: Value::Float(value.min(metric.max_value.next_down())),
+                value: Value::from_f64(value.min(metric.max_value.next_down()))?,
                 unit: metric.unit.clone(),
                 timestamp,
             });
         }
-        MeasurementBatch {
+        Ok(MeasurementBatch {
             received_at,
             measurements,
-        }
+        })
     }
 }
 
@@ -162,7 +162,7 @@ mod tests {
             Generator::new(source("* * * * * *", -1.0, (-1.0_f64).next_up())).unwrap();
         let received = Instant::now();
         for _ in 0..16 {
-            let batch = generator.sample(UNIX_EPOCH, received);
+            let batch = generator.sample(UNIX_EPOCH, received).unwrap();
             assert_eq!(batch.received_at, received);
             let m = &batch.measurements[0];
             assert_eq!(m.timestamp, UNIX_EPOCH);
@@ -170,7 +170,7 @@ mod tests {
             assert_eq!(m.key.name.0, "a.b");
             assert!(m.key.labels.is_empty());
             assert_eq!(m.unit.as_deref(), Some("W"));
-            assert_eq!(m.value, Value::Float(-1.0));
+            assert_eq!(m.value, Value::from(-1_i64));
         }
     }
 }

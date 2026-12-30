@@ -85,7 +85,7 @@ fn sample(source: &str, name: &str) -> Measurement {
             name: MetricName(name.into()),
             labels: Labels::new(),
         },
-        value: Value::Float(427.5),
+        value: "427.50".parse().unwrap(),
         unit: Some("W".into()),
         timestamp: UNIX_EPOCH + Duration::from_secs(123),
     }
@@ -138,7 +138,7 @@ fn fan_out_preserves_observation_then_rule_order_and_isolates_projections() {
 
     let first = power("WR17", "01");
     let mut second = first.clone();
-    second.value = Value::Unsigned(u64::MAX);
+    second.value = Value::from(u64::MAX);
     second.timestamp += Duration::from_secs(1);
     let input = batch(vec![first, second]);
     let original = input.clone();

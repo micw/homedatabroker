@@ -2,7 +2,8 @@
 use std::fmt::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::measurement::{Labels, Measurement, Value};
+use super::Output;
+use crate::measurement::{Labels, Measurement};
 use crate::runtime::queue::Pending;
 
 fn identifier(text: &str, metric: bool) -> bool {
@@ -34,7 +35,7 @@ fn unix_seconds(time: SystemTime) -> i128 {
     }
 }
 
-fn line(out: &mut impl Write, sample: &Measurement) -> fmt::Result {
+fn line(out: &mut impl Write, sample: &Measurement, number: &str) -> fmt::Result {
     out.write_str(&sample.key.name.0)?;
     let mut first = true;
     for (key, value) in &sample.key.labels {
@@ -57,12 +58,7 @@ fn line(out: &mut impl Write, sample: &Measurement) -> fmt::Result {
     if !first {
         out.write_char('}')?;
     }
-    match sample.value {
-        Value::Integer(v) => write!(out, " {v}")?,
-        Value::Unsigned(v) => write!(out, " {v}")?,
-        Value::Float(v) => write!(out, " {v}")?,
-    }
-    writeln!(out, " {}", unix_seconds(sample.timestamp))
+    writeln!(out, " {number} {}", unix_seconds(sample.timestamp))
 }
 
 // Stop during escaping, not after allocating the whole expanded string.
@@ -87,11 +83,11 @@ pub(super) struct Candidate {
     pub samples: usize,
 }
 
-impl Candidate {
-    pub async fn encode(mut item: Pending, limit: usize) -> Option<Self> {
+impl Output {
+    pub(super) async fn encode(&mut self, mut item: Pending) -> Option<Candidate> {
         let mut out = Limited {
             text: String::new(),
-            limit,
+            limit: self.batch.bytes(),
         };
         let mut oversize = false;
         let mut invalid = 0;
@@ -100,18 +96,21 @@ impl Candidate {
             if i % 256 == 0 {
                 tokio::task::yield_now().await;
             }
-            if !metric_name(&sample.key.name.0)
-                || !valid_labels(&sample.key.labels)
-                || matches!(sample.value, Value::Float(f) if !f.is_finite())
+            if metric_name(&sample.key.name.0)
+                && valid_labels(&sample.key.labels)
+                && let Some(number) = sample.value.as_f64_text()
             {
+                if !oversize {
+                    oversize = line(&mut out, sample, &number).is_err();
+                }
+            } else {
                 invalid += 1;
-            } else if !oversize {
-                oversize = line(&mut out, sample).is_err();
             }
         }
         let samples = measurements.len() - invalid;
         if invalid > 0 {
             item.discard_invalid(invalid);
+            self.report_invalid(invalid);
         }
         if oversize {
             item.reject_oversize();
@@ -119,7 +118,7 @@ impl Candidate {
         } else if samples == 0 {
             None
         } else {
-            Some(Self {
+            Some(Candidate {
                 item,
                 body: out.text,
                 samples,

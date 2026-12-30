@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::Instant;
 
-use crate::measurement::{Measurement, MeasurementBatch};
+use crate::measurement::{Measurement, MeasurementBatch, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reject {
@@ -151,6 +151,7 @@ fn charge(batch: &MeasurementBatch) -> Option<usize> {
     for sample in &batch.measurements {
         let key = &sample.key;
         bytes = bytes
+            .checked_add(Value::HEAP_BUDGET)?
             .checked_add(key.source.0.capacity())?
             .checked_add(key.name.0.capacity())?
             .checked_add(sample.unit.as_ref().map_or(0, String::capacity))?;
@@ -377,7 +378,7 @@ impl Drop for Permit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::measurement::{MetricKey, MetricName, SourceId, Value};
+    use crate::measurement::{MetricKey, MetricName, SourceId};
     use std::time::{Instant, UNIX_EPOCH};
 
     fn batch(samples: usize) -> MeasurementBatch {
@@ -390,13 +391,26 @@ mod tests {
                         name: MetricName("power".into()),
                         labels: [("meter".into(), "01".into())].into(),
                     },
-                    value: Value::Integer(42),
+                    value: Value::from(42_i64),
                     unit: Some("W".into()),
                     timestamp: UNIX_EPOCH,
                 };
                 samples
             ],
         }
+    }
+
+    #[test]
+    fn queue_charges_coefficient_storage_per_live_sample() {
+        let mut data = batch(2);
+        data.measurements[0].value = "9".repeat(256).parse().unwrap();
+        let bytes = charge(&data).unwrap();
+        let min =
+            size_of::<MeasurementBatch>() + 2 * (size_of::<Measurement>() + Value::HEAP_BUDGET);
+        assert!(bytes >= min);
+        let (sender, _rx, stats) = channel(1, bytes - 1).unwrap();
+        assert_eq!(sender.try_send(data), Err(Reject::Oversize));
+        assert_eq!(stats.snapshot().pending_bytes, 0);
     }
 
     #[tokio::test(start_paused = true)]

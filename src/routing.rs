@@ -77,7 +77,7 @@ impl Rule {
                 name,
                 labels,
             },
-            value: input.value,
+            value: input.value.clone(),
             unit: input.unit.clone(),
             timestamp: input.timestamp,
         })
