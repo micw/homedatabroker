@@ -1,7 +1,7 @@
 """Loopback solar acceptance: python3 tests/solar.py [--binary PATH].
 
 Requires the assembled binary, mosquitto (-v subscription logs), paho-mqtt,
-and POSIX signals. Uses only synthetic config, credentials and measurements.
+PyYAML, Europe/Berlin zone data and POSIX signals. Uses only synthetic config, credentials and measurements.
 """
 
 import argparse
@@ -162,14 +162,14 @@ class Solar(unittest.TestCase):
             ])
         self.until(ready, "all solar subscriptions at expected QoS", timeout=15)
 
-    def publish(self, topic, payload, retain=False):
-        msg = self.publisher.publish("solar/" + topic, payload, qos=2, retain=retain)
+    def publish(self, topic, payload, retain=False, *, prefix="solar/", qos=2):
+        msg = self.publisher.publish(prefix + topic, payload, qos=qos, retain=retain)
 
         def acknowledged():
             self.assertEqual(self.publisher.loop(timeout=0.1), mqtt.MQTT_ERR_SUCCESS)
             return msg.is_published()
 
-        self.until(acknowledged, f"QoS 2 ack for {topic}", timeout=3)
+        self.until(acknowledged, f"QoS {qos} ack for {topic}", timeout=3)
 
     def healthy(self):
         for path in ("/health/live", "/health/ready", "/healthcheck"):
@@ -218,6 +218,65 @@ class Solar(unittest.TestCase):
         log = self.app_log.read_text()
         self.assertIn('dropped_batches=3 dropped_samples=3', log)
         self.assertEqual(log.count('ERROR queue drop'), 1)
+
+    def test_sockets(self):
+        import json
+        from datetime import datetime
+        import yaml
+
+        cfg = yaml.safe_load(Path("tests/fixtures/sockets.yaml").read_text())
+        source, = cfg["sources"]
+        output, = cfg["outputs"]
+        source.update(mqttHost=HOST, mqttPort=self.port)
+        output.update(url=f"http://{HOST}:{self.server.server_port}{MIRROR}", batch={"maxSamples": 1})
+        self.yaml.write_text(yaml.safe_dump(cfg, sort_keys=False))
+        self.mosquitto()
+        self.app_log = self.root / "app.log"
+        self.app = self.launch([
+            "env", "TZ=Europe/Berlin", str(Path(self.binary).resolve()), "run", "--config", self.yaml,
+            "--health-listen", f"{HOST}:{self.health}",
+        ], self.app_log)
+        self.until(lambda: "steckdose/+/SENSOR (QoS 1)" in self.log.read_text(), "socket subscription")
+
+        def send(payload):
+            self.publish("steckdose/01/SENSOR", payload, prefix="", qos=1)
+
+        def body(stamp, total=True):
+            labels = '{meter="01",type="steckdose"}'
+            lines = f"power{labels} 42 {stamp}\n"
+            if total:
+                lines += f"totalEnergy{labels} 12.5 {stamp}\n"
+            return (lines + f"voltage{labels} 231 {stamp}\n").encode()
+
+        energy = {"Total": 12.5, "Power": 42, "Voltage": 231}
+        expected = []
+        for device, offset in [("2024-01-15T12:00:00", "+01:00"),
+                               ("2024-07-15T12:00:00", "+02:00"),
+                               ("2024-07-15T12:00:00-03:00", "")]:
+            send(json.dumps({"Time": device, "ENERGY": energy}))
+            expected.append(body(int(datetime.fromisoformat(device + offset).timestamp())))
+        send('{"ENERGY":{"Power":999},"secret":"broken-json-marker"')
+        self.until(lambda: self.counts()[MIRROR] >= 3, "device times")
+        for case, packet in [
+            ("invalid time", {"Time": "bad-time-marker", "ENERGY": energy}),
+            ("missing time", {"ENERGY": {"Power": 42, "Voltage": 231}}),
+        ]:
+            index = len(expected)
+            start = int(time())
+            send(json.dumps(packet))
+            self.until(lambda: self.counts()[MIRROR] > index, case)
+            end = int(time())
+            stamp = int(self.server.posts[MIRROR][index][2].split()[2])
+            self.assertTrue(start <= stamp <= end, (case, stamp))
+            expected.append(body(stamp, total="Total" in packet["ENERGY"]))
+        self.app.terminate()
+        self.assertEqual(self.app.wait(timeout=3), 0)
+        self.assertEqual(self.counts(), {PRIMARY: 0, MIRROR: 5})
+        bodies = [data for _, _, data in self.server.posts[MIRROR]]
+        self.assertEqual(bodies, expected)
+        diagnostics = self.app_log.read_text()
+        for marker in ("broken-json-marker", "bad-time-marker", "steckdose/01/SENSOR", MIRROR):
+            self.assertNotIn(marker, diagnostics)
 
     def test_solar(self):
         broker = self.mosquitto()

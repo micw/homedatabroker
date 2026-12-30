@@ -90,19 +90,26 @@ impl Fields {
                     self.visit(value, child(&(index + 1).to_string()), depth + 1)?;
                 }
             }
-            b'n' | b't' | b'f' => (),
             _ => {
-                // Raw numeric tokens go through the same range checks as RAW MQTT.
+                // Count every scalar path before numeric filtering. Even an ignored
+                // value must not hide a collision with another dotted key.
+                let key = if depth == 0 { "VALUE".into() } else { path };
+                if self.0.len() >= 256 {
+                    return None;
+                }
                 let value: String = if text.starts_with('"') {
                     serde_json::from_str(text).ok()?
                 } else {
                     text.into()
                 };
-                if value.len() <= MAX_FIELD {
-                    let key = if depth == 0 { "VALUE".into() } else { path };
-                    if self.0.len() >= 256 || self.0.insert(key, value).is_some() {
-                        return None;
-                    }
+                // Empty text is neither a number nor a device timestamp.
+                let value = if value.len() > MAX_FIELD {
+                    String::new()
+                } else {
+                    value
+                };
+                if self.0.insert(key, value).is_some() {
+                    return None;
                 }
             }
         }

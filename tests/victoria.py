@@ -98,6 +98,9 @@ def solar(directory, broker, vm):
     mqtt = port()
     topics = [f'solar/+/{"0" if name in ("frequency", "temperature") else "+"}/{name}'
               for name in NAMES]
+    routes = [{'source': 'solar.' + name} for name in NAMES]
+    for key, name in [('Total', 'totalEnergy'), ('Power', 'power'), ('Voltage', 'voltage')]:
+        routes.append({'source': 'solar.plug.ENERGY.' + key, 'name': name})
     config = directory / 'solar.yaml'
     config.write_text(f'''sources:
   - id: solar
@@ -111,13 +114,22 @@ def solar(directory, broker, vm):
           type: solar
           meter: $(TOPIC:2)
           channel: $(TOPIC:3)
+      - topics: [steckdose/+/SENSOR]
+        extract: JSON
+        metric: plug.$(JSON:KEY)
+        time: $(JSON:Time)
+        labels: {{type: steckdose, meter: $(TOPIC:2)}}
 outputs:
   - id: vm
     type: openmetrics
     url: http://{HOST}:{vm}{IMPORT}
-    metrics: {json.dumps([{'source': 'solar.' + name} for name in NAMES])}
+    metrics: {json.dumps(routes)}
 ''')
-    messages = []
+    topics.append('steckdose/+/SENSOR')
+    messages = [('steckdose/01/SENSOR', json.dumps({
+        'Time': '2024-01-01T01:00:00.789+01:00',
+        'ENERGY': {'Power': 42, 'Total': 12.5, 'Voltage': 231, 'Other': 7},
+    }), 1, False)]
     expected = []
     for meter in ['WR17', 'WR18']:
         for name, channel in zip(NAMES, ['01', '01', '01', '0', '0'], strict=True):
@@ -151,6 +163,14 @@ outputs:
         if expected:
             raise AssertionError(expected)
         print('Solar samples verified:', len(actual))
+        device = list(samples(vm, 1704067199, 1704067201))
+        wanted = [({'__name__': name, 'meter': '01', 'type': 'steckdose'}, 1704067200000, value)
+                  for name, value in [('power', 42), ('totalEnergy', 12.5), ('voltage', 231)]]
+        for sample in device:
+            wanted.remove(sample)
+        if wanted:
+            raise AssertionError(wanted)
+        print('Socket samples at device time verified:', len(device))
 
 
 def main():

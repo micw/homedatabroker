@@ -16,14 +16,20 @@ cargo run --locked -- validate --config tests/fixtures/solar.yaml
 cargo run --locked -- run --config /path/to/solar.yaml --health-listen 127.0.0.1:8080
 ```
 
-- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. No JSON, SML or MQTT publishing yet.
+- [MQTT](docs/adr/0006-mqtt.md): clean session, reconnect and resubscription, optional `mqttTls`, `mqttPort`, `mqttUsername` and `mqttPassword`. `extract: RAW`, `qos: 2` and `retained: ignore` by default. Use `retained: accept` to restore Java snapshot behavior. MQTT wildcards are not output selectors. `$(TOPIC:n)` is one-based; `$(VALUE)` is the numeric payload. Per source: 32 mappings and 64 filters; topics up to 1024 bytes, 16 labels per mapping, templates and expanded fields up to 256 bytes. JSON extraction is described below. No SML or MQTT publishing yet.
 - [HTTP push](docs/adr/0007-http-output.md): `type: openmetrics`, Prometheus text import, Unix seconds. Basic auth when both credentials are nonblank. Plain HTTP exposes credentials; prefer HTTPS. Rustls checks system roots. No redirects. Enter an absolute URL with an already encoded path/query and no userinfo, fragment or dot segments.
 - Each HTTP output combines deliveries (defaults: `batch.flushInterval: 1s`, `batch.maxSamples: 256`, `batch.maxBytes: 256KiB`) independently of its backlog limits (`queue.maxBatches: 1024`, `queue.maxBytes: 4MiB`). Durations support integer ms/s/m; sizes support bytes, KiB and MiB. Temporary failures retry the identical body indefinitely with backoff, so duplicates are possible. Full queues reject newest arrivals only at that destination; terminal failures discard the affected request. No disk replay.
 - No HTTP listener unless explicitly enabled. GET `/health/live` (also `/healthcheck`) and `/health/ready` report local process state, **not** downstream delivery. A disconnected broker or saturated output does not take the web interface offline.
 
+### Socket meters: JSON and device time
+
+The [socket fixture](tests/fixtures/sockets.yaml) maps `steckdose/+/SENSOR` using one `extract: JSON` subscription. For `steckdose/01/SENSOR` with `{"Time":"2024-01-01T01:00:00+01:00","ENERGY":{"Total":12.5,"Power":42,"Voltage":231}}`, all three observations share Unix second `1704067200` and labels `meter="01",type="steckdose"`. `metric: $(JSON:KEY)` exposes dotted paths; only the explicitly routed fields are exported as `totalEnergy`, `power` and `voltage`. Use a prefix like `plug.$(JSON:KEY)` when sharing an MQTT source with other devices.
+
+Optional `time: $(JSON:Time)` reads a date-time string from a flattened field. An explicit offset wins; local device time uses the system zone (set `TZ=Europe/Berlin` for these meters). Missing, invalid or unconfigured time uses packet reception time. [ADR 0008](docs/adr/0008-mqtt-json.md) covers numeric filtering, limits, arrays and DST. No JSONPath expressions or automatic epoch inference.
+
 ### Local acceptance tests
 
-Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, paho-mqtt 1.6, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
+Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
 
 ```sh
 python3 tests/solar.py
@@ -50,7 +56,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy` and `mqtt` (RAW) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy` and `mqtt` (RAW or JSON) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 

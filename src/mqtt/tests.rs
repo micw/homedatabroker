@@ -278,6 +278,9 @@ fn json_limits_are_atomic_and_do_not_discard_raw_siblings() {
     assert_eq!(count(&array(255)), 511);
     assert_eq!(count(&array(256)), 1);
     assert_eq!(count("{"), 1);
+    assert_eq!(count(r#"{"a.b":2,"a":{"b":false}}"#), 1);
+    assert_eq!(count(&format!("[1{}]", ",null".repeat(256))), 1);
+    assert_eq!(count(&format!("[1{}]", ",null".repeat(255))), 3);
     assert_eq!(count(&format!("{}1{}", "[".repeat(25), "]".repeat(25))), 1);
     let single = config(mapping);
     assert_eq!(
