@@ -32,7 +32,7 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | `hdb_source_measurements_total` | Measurements produced before routing, including unmapped readings. |
 | `hdb_source_connected` | MQTT only: 1 after the current session's complete successful SUBACK, otherwise 0. |
 | `hdb_source_reconnects_total` | MQTT attempts after the first. |
-| `hdb_source_errors_total` | `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
+| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
 | `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
 | `hdb_output_dropped_batches_total` | Deliveries refused at queue admission (capacity or size). |
@@ -82,13 +82,22 @@ For source `mqtt`, select e.g. `{source: mqtt.grid.energyImportTotal, name: ener
 
 Only the first transport frame is used. Transport and message CRCs must pass. Readings use receipt time; a seconds index is not a UTC timestamp. See [ADR 0009](docs/adr/0009-mqtt-sml.md) for the 64-bit integer and 256-reading limits. This is not a serial port driver.
 
-### Local acceptance tests
+## Modbus TCP and UDP input
+
+Validate the [read-only example](tests/fixtures/modbus.yaml) offline with `cargo run --locked -- validate --config tests/fixtures/modbus.yaml`. It uses a reserved host and synthetic registers. Both `modbus-tcp` and `modbus-udp` use MBAP framing, **not** RTU over TCP. Specify `connection.host` and optionally `connection.port` (default **502**, correcting the Java default of 509). `unitId` defaults to 0; set the actual unit required by your endpoint.
+
+Each `type: input` metric reads one or two consecutive input registers (FC04) at the exact zero-based `register` address. `int16`, `uint16`, `int32` and `uint32` use big-endian byte and word order. `scale` is a signed power of ten (default 0, range −1024…1024). Example: register value `-123` with `scale: -1` yields `-12.3`. No grouping across metrics or writes.
+
+Sources with the same transport, configured host and effective port share one worker and socket. It polls metrics in declaration order. A failure ends that source's current poll but leaves earlier readings intact; another unit can continue. The three-second deadline covers resolution, connection, request and response. Transport, timeout and malformed-frame failures discard the socket. A valid device exception keeps it. The next scheduled poll retries without replaying missed ticks. See [ADR 0012](docs/adr/0012-modbus-input.md).
+
+## Local acceptance tests
 
 Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
 
 ```sh
 python3 tests/solar.py
 python3 -B tests/sml.py
+python3 -B tests/modbus.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored
@@ -102,7 +111,7 @@ cargo run --locked -- run --config tests/fixtures/dummy-console.yaml
 
 This produces `dummy.dummy1` and `dummy.dummy3` every two seconds, not the unmapped `dummy.dummy2`. Lines contain local ISO 8601 time with milliseconds and an explicit offset (e.g. `2026-12-29T18:32:00.001+01:00`), the exact reference, a synthetic number and the optional unit. Jiff uses the system time zone; install zoneinfo and set `TZ` as appropriate. Ctrl-C or SIGTERM on Unix stops input and gives all outputs a **shared** 20 seconds to finish. Local failure or incomplete drain exits nonzero. On exit, losses are reported as dropped, queued but unsent, or in flight with unknown outcome. Final stderr reporting is best effort (100 ms limit so a blocked log pipe cannot hang shutdown). There is no durable storage.
 
-The dummy test source does **not** implement a general Spring cron scheduler. Use `*`, `*/N` (1–60) or a fixed second (0–59), then five `*` fields. Steps restart at minute boundaries. Unsupported expressions and nonpositive or nonfinite range widths fail before workers start. Values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
+The dummy and Modbus sources implement a subset of Spring cron. Use `*`, `*/N`, a fixed second `s` or `s/N` (s: 0–59, N: 1–60), then five `*` fields. Steps restart at minute boundaries. For example, `14/15 * * * * *` fires at seconds 14, 29, 44 and 59. Unsupported expressions and nonpositive or nonfinite dummy range widths fail before workers start. Dummy values are deterministic test data in `[minValue, maxValue)`. Require at least one source and output. Limits: 32 sources, 8 outputs, 256 metrics per source, 256 bytes per source/metric ID or unit, 512 rules and 512 projected measurements per acquisition.
 
 The current-thread Tokio runtime (MIT) provides async workers, timers, bounded channels and signal handling without a multithread executor. Each console output has a bounded FIFO (64 batches and 1 MiB estimated payload including in-flight data, not an RSS cap) and one blocking writer thread. Full queues reject newest deliveries independently. [ADR 0005](docs/adr/0005-runtime.md) describes the internal probes: local workers check in during healthy idle periods, but a stalled worker fails after 30 seconds. Remote connectivity and queue saturation belong in operational monitoring rather than liveness or readiness.
 
@@ -112,7 +121,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It does **not** evaluate cron syntax, resolve metric references or check numeric bounds against one another. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy`, `modbus-tcp`, `modbus-udp` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console` and `openmetrics` outputs. The command checks YAML structure, fields and types without starting a broker. It checks Modbus schedules and register spans but does **not** evaluate dummy cron syntax, resolve metric references or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 
@@ -134,7 +143,7 @@ See [Examples.md](Examples.md) for configuration examples.
 
 ### ModBus-TCP
 
-This source can read ModBus registers via TCP (Modbus RTU over TCP). I use it already in production to read my Growatt TL3-X PV inverter via a PE11 RS485-to-Ethernet adapter.
+This source can read Modbus registers via standard Modbus TCP. I use it already in production to read my Growatt TL3-X PV inverter via a PE11 RS485-to-Ethernet adapter.
 
 No documentation available yet, see config.example.yaml for an example that works for my PV inverter.
 

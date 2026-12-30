@@ -1,0 +1,17 @@
+sources:
+  - id: grid
+    type: modbus-tcp
+    connection:
+      host: meter.example.invalid
+      port: 502
+    unitId: 7
+    cron: "14/15 * * * * *"
+    metrics:
+      - {id: power, type: input, register: 100, format: int16, scale: -1, unit: W}
+      - {id: imported, type: input, register: 102, format: uint32, scale: -2, unit: kWh}
+outputs:
+  - id: local
+    type: console
+    metrics:
+      - source: grid.power
+      - source: grid.imported

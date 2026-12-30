@@ -1,6 +1,6 @@
 # 0012 — Scheduled Modbus IP input
 
-Scope: Java-compatible read-only `modbus-tcp` and `modbus-udp`, not serial RTU, writes, discovery or automatic register grouping. Correct the unused Java default port 509 to **502** on both transports. Do not edit the Java reference. Keep explicit ports, `connection.host`, `unitId` (default 0), `cron`, and `metrics` with `id`, `type: input`, zero-based `register`, `format`, optional `unit` and `scale` (power of ten, default 0).
+Scope: Java-compatible read-only `modbus-tcp` and `modbus-udp`, not serial RTU, writes, discovery or automatic register grouping. Correct the Java default port 509 to **502** on both transports. Existing deployments with an explicit port are unaffected. Limit each source to 256 metrics and each host, metric ID and unit to 256 bytes. Keep explicit ports, `connection.host`, `unitId` (default 0), `cron`, and `metrics` with `id`, `type: input`, zero-based `register`, `format`, optional `unit` and `scale` (power of ten, default 0).
 
 ## Decisions
 
