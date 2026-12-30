@@ -1,6 +1,7 @@
 //! Local lifecycle for long-lived workers. See ADR 0005.
 mod dummy;
 pub mod health;
+pub(crate) mod metrics;
 mod pipeline;
 mod probes;
 pub mod queue;

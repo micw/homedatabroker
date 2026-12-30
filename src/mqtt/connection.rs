@@ -2,7 +2,7 @@ use super::{MAX_PACKET, Mqtt};
 use crate::{
     Component,
     measurement::MeasurementBatch,
-    runtime::{WorkerResult, health::Worker, notice},
+    runtime::{WorkerResult, health::Worker, metrics::Source, notice},
 };
 use rumqttc::{
     AsyncClient, Event, Incoming, MqttOptions, Outgoing, SubAck, SubscribeFilter,
@@ -63,6 +63,23 @@ fn granted(ack: &SubAck, filters: &[SubscribeFilter]) -> bool {
 pub async fn run(
     source: Component<Mqtt>,
     worker: Worker,
+    emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
+) -> WorkerResult {
+    run_observed(source, worker, Source::default(), emit).await
+}
+
+// The supervisor cancels intake by dropping the future during output drain.
+struct Session<'a>(&'a Source);
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        self.0.disconnected();
+    }
+}
+
+pub(crate) async fn run_observed(
+    source: Component<Mqtt>,
+    worker: Worker,
+    stats: Source,
     mut emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
 ) -> WorkerResult {
     source.config.validate()?;
@@ -85,6 +102,7 @@ pub async fn run(
             .capacity(1)
             .try_build()
             .map_err(|_| "invalid MQTT options")?;
+        let session = Session(&stats);
         let mut phase = Phase::Connecting;
         let mut deadline = Instant::now() + HANDSHAKE;
         let reason = loop {
@@ -114,10 +132,15 @@ pub async fn run(
                         break "invalid or refused subscription";
                     }
                     phase = Phase::Subscribed;
+                    stats.subscribed();
                     backoff = INITIAL;
                 }
                 Event::Incoming(Incoming::Publish(publish)) => {
-                    if let Some(batch) = source.config.acquisition(&source.id, &publish) {
+                    if let Some(batch) = source
+                        .config
+                        .observed_acquisition(&source.id, &publish, &stats)
+                    {
+                        stats.measurements(batch.measurements.len());
                         emit(batch)?;
                     }
                 }
@@ -134,6 +157,8 @@ pub async fn run(
             worker.checkpoint();
             tokio::task::yield_now().await;
         };
+        drop(session);
+        stats.session_failed();
         drop(connection);
         drop(client);
         worker.checkpoint();
@@ -144,5 +169,6 @@ pub async fn run(
         let jitter = getrandom::u32().map_err(|_| "cannot jitter MQTT reconnect")? % 251;
         time::sleep(backoff * (750 + jitter) / 1000).await;
         backoff = (backoff * 2).min(CAP);
+        stats.reconnect();
     }
 }

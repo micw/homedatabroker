@@ -1,5 +1,6 @@
 //! Per-output FIFO. The budget follows each batch through dequeue and retries.
 
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -50,6 +51,8 @@ struct Losses {
 struct State {
     counts: Snapshot,
     losses: Losses,
+    // One count per held permit; admissions can tie and settle out of order.
+    admissions: BTreeMap<Instant, usize>,
 }
 
 impl State {
@@ -88,7 +91,7 @@ impl State {
 pub struct Stats(Arc<Mutex<State>>);
 
 impl Stats {
-    // Only counter updates under this lock, never channel operations or awaits.
+    // Only queue accounting under this lock, never channel operations or awaits.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -97,6 +100,16 @@ impl Stats {
     /// settling. Final accounting is valid after joining *all* senders and workers.
     pub fn snapshot(&self) -> Snapshot {
         self.lock().counts
+    }
+
+    /// Sample counters and the oldest queued or in-flight admission together.
+    pub(crate) fn telemetry(&self) -> (Snapshot, Duration) {
+        let state = self.lock();
+        let age = state
+            .admissions
+            .first_key_value()
+            .map_or(Duration::ZERO, |(at, _)| at.elapsed());
+        (state.counts, age)
     }
 }
 
@@ -195,8 +208,8 @@ impl Sender {
             return Err(Reject::Closed);
         }
         let max_batches = self.tx.max_capacity();
-        let enqueued_at = Instant::now();
         let mut state = self.stats.lock();
+        let enqueued_at = Instant::now();
         let counts = &mut state.counts;
         let fits = counts.queued_batches + counts.in_flight_batches < max_batches
             && bytes.is_some_and(|n| n <= self.max_bytes - counts.pending_bytes);
@@ -221,21 +234,19 @@ impl Sender {
         counts.queued_batches += 1;
         counts.queued_samples += samples;
         counts.pending_bytes += bytes;
+        *state.admissions.entry(enqueued_at).or_default() += 1;
         let recovery = state.recovered();
         drop(state);
 
         let permit = Permit {
             stats: self.stats.clone(),
+            enqueued_at,
             samples,
             bytes,
             in_flight: false,
             outcome: Outcome::Unsent,
         };
-        slot.send(Pending {
-            batch,
-            enqueued_at,
-            permit,
-        });
+        slot.send(Pending { batch, permit });
         if let Some(losses) = recovery {
             self.report("queue recovered", losses);
         }
@@ -274,7 +285,6 @@ impl Receiver {
 
 pub struct Pending {
     batch: MeasurementBatch,
-    enqueued_at: Instant,
     // Declared last to release capacity only after the payload is dropped.
     permit: Permit,
 }
@@ -298,7 +308,7 @@ impl Pending {
     }
 
     pub fn enqueued_at(&self) -> Instant {
-        self.enqueued_at
+        self.permit.enqueued_at
     }
 
     /// Settle invalid siblings without releasing storage still owned by the batch.
@@ -347,6 +357,7 @@ enum Outcome {
 
 struct Permit {
     stats: Stats,
+    enqueued_at: Instant,
     samples: usize,
     bytes: usize,
     in_flight: bool,
@@ -355,7 +366,14 @@ struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let counts = &mut self.stats.lock().counts;
+        let mut state = self.stats.lock();
+        if let Entry::Occupied(mut entry) = state.admissions.entry(self.enqueued_at) {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+        let counts = &mut state.counts;
         counts.pending_bytes -= self.bytes;
         if self.in_flight {
             counts.in_flight_batches -= 1;
@@ -448,6 +466,56 @@ mod tests {
                 ..Snapshot::default()
             }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oldest_admission_survives_retry_and_out_of_order_settlement() {
+        let (tx, mut rx, stats) = channel(3, usize::MAX).unwrap();
+        tx.try_send(batch(1)).unwrap();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(
+            stats.telemetry(),
+            (stats.snapshot(), Duration::from_secs(2))
+        );
+        let mut first = rx.try_recv().unwrap();
+        rx.record_attempt(false);
+        first.mark_attempted();
+        tx.try_send(batch(1)).unwrap();
+        let middle = rx.try_recv().unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        tx.try_send(batch(1)).unwrap();
+        let lookahead = rx.try_recv().unwrap();
+        middle.reject_oversize();
+        rx.record_attempt(true);
+        first.mark_attempted();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let (counts, age) = stats.telemetry();
+        assert_eq!(counts, stats.snapshot());
+        assert_eq!(counts.retries, 1);
+        assert_eq!(age, Duration::from_secs(6));
+        first.complete();
+        assert_eq!(stats.telemetry().1, Duration::from_secs(1));
+        drop(lookahead);
+        assert_eq!(stats.telemetry().1, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_admissions_age_until_the_last_permit_drops() {
+        let (tx, mut rx, stats) = channel(2, usize::MAX).unwrap();
+        tx.try_send(batch(1)).unwrap();
+        tx.try_send(batch(1)).unwrap();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(tx.try_send(batch(1)), Err(Reject::Full));
+        rx.try_recv().unwrap().complete();
+        let mut invalid = rx.try_recv().unwrap();
+        invalid.discard_invalid(1);
+        let (counts, age) = stats.telemetry();
+        assert_eq!(counts.in_flight_samples, 0);
+        assert_eq!(counts.invalid_samples, 1);
+        assert_eq!(age, Duration::from_millis(250));
+        drop(invalid);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(stats.telemetry().1, Duration::ZERO);
     }
 
     #[test]

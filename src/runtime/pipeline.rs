@@ -1,5 +1,5 @@
 //! First runnable slice: scheduled test measurements to serial console workers.
-use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, queue};
+use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, metrics, queue};
 use crate::{Plan, measurement::MeasurementBatch, routing::Router};
 use std::{
     collections::HashMap,
@@ -99,14 +99,18 @@ pub async fn run_with_probes(
 ) -> Result<String, String> {
     preflight(&plan)?;
     let router = Arc::new(plan.router()?);
+    let mut telemetry = metrics::Metrics::default();
     let mut generators = Vec::new();
     let mut brokers = Vec::new();
     for crate::Component { id, config } in plan.sources {
         match config {
-            crate::Source::Dummy(config) => {
-                generators.push(Generator::new(crate::Component { id, config })?)
+            crate::Source::Dummy(config) => generators.push((
+                Generator::new(crate::Component { id, config })?,
+                telemetry.source(false),
+            )),
+            crate::Source::Mqtt(config) => {
+                brokers.push((crate::Component { id, config }, telemetry.source(true)))
             }
-            crate::Source::Mqtt(config) => brokers.push(crate::Component { id, config }),
         }
     }
     let listener = match address {
@@ -126,6 +130,10 @@ pub async fn run_with_probes(
             crate::Output::OpenMetrics(config) => config.limits(),
         };
         let (sender, receiver, counters) = queue::channel(batches, bytes)?;
+        telemetry.output(
+            matches!(&output.config, crate::Output::OpenMetrics(_)),
+            counters.clone(),
+        );
         stats.push((output.id.clone(), counters));
         outputs.insert(output.id.clone(), sender.with_id(&output.id));
         match output.config {
@@ -140,15 +148,24 @@ pub async fn run_with_probes(
         }
     }
     let outputs = Arc::new(outputs);
-    for generator in generators {
-        tasks.source(|worker| produce(worker, generator, router.clone(), outputs.clone()));
+    for (generator, source_stats) in generators {
+        tasks.source(|worker| {
+            produce(
+                worker,
+                generator,
+                source_stats,
+                router.clone(),
+                outputs.clone(),
+            )
+        });
     }
-    for source in brokers {
+    for (source, source_stats) in brokers {
         let outputs = outputs.clone();
         let router = router.clone();
         tasks.source(|worker| {
-            crate::mqtt::run(source, worker, move |batch| {
+            crate::mqtt::run_observed(source, worker, source_stats.clone(), move |batch| {
                 if !router.within_limit(&batch, 512) {
+                    source_stats.projection_failed();
                     super::notice("ERROR MQTT acquisition exceeds projection limit".into());
                     return Ok(());
                 }
@@ -159,7 +176,12 @@ pub async fn run_with_probes(
     drop(outputs); // Only sources may keep the queues open during shutdown.
     let result = if let Some(listener) = listener {
         let health = tasks.health();
-        supervise(tasks, shutdown, super::probes::serve(listener, health)).await
+        supervise(
+            tasks,
+            shutdown,
+            super::probes::serve(listener, health, telemetry),
+        )
+        .await
     } else {
         tasks.run(shutdown).await
     };
@@ -228,6 +250,7 @@ async fn probe_failure_does_not_cancel_drain() {
 async fn produce(
     worker: Worker,
     mut source: Generator,
+    stats: metrics::Source,
     router: Arc<Router>,
     outputs: Arc<HashMap<String, queue::Sender>>,
 ) -> WorkerResult {
@@ -241,6 +264,7 @@ async fn produce(
             }
         }
         let batch = source.sample(SystemTime::now(), std::time::Instant::now())?;
+        stats.measurements(batch.measurements.len());
         dispatch(&outputs, router.route(&batch))?;
     }
 }

@@ -8,6 +8,7 @@ mod sml;
 mod tests;
 
 pub use connection::run;
+pub(crate) use connection::run_observed;
 
 use hdb_config::{Config, Cursor, Errors, Fields, Record};
 use mapping::{LabelTemplates, Template};

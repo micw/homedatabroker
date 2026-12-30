@@ -5,6 +5,7 @@ use super::{
 use crate::measurement::{
     Labels, Measurement, MeasurementBatch, MetricKey, MetricName, SourceId, Value,
 };
+use crate::runtime::metrics::Source;
 use hdb_config::{Config, Cursor, Errors};
 use rumqttc::Publish;
 use std::{
@@ -344,10 +345,16 @@ impl Metric {
         source: &str,
         input: &Input<'_>,
         timestamp: SystemTime,
+        decode_error: &mut bool,
     ) -> Option<Measurement> {
         let value = match input.reading {
             Some(r) if self.value.is_bare_value() => r.value.clone(),
-            _ => self.value.render(input)?.parse().ok()?,
+            _ => self
+                .value
+                .render(input)?
+                .parse()
+                .inspect_err(|_| *decode_error = true)
+                .ok()?,
         };
         let metric = self.metric.render(input)?;
         if metric.trim().is_empty() {
@@ -390,13 +397,26 @@ fn matches(filter: &str, levels: &[&str]) -> bool {
 }
 
 impl Mqtt {
+    #[cfg(test)]
     pub(super) fn acquisition(&self, source: &str, publish: &Publish) -> Option<MeasurementBatch> {
+        self.observed_acquisition(source, publish, &Source::default())
+    }
+
+    pub(super) fn observed_acquisition(
+        &self,
+        source: &str,
+        publish: &Publish,
+        stats: &Source,
+    ) -> Option<MeasurementBatch> {
         let received_at = Instant::now();
         let timestamp = SystemTime::now();
         if publish.topic.len() > MAX_TOPIC || publish.payload.len() > super::MAX_PACKET {
+            stats.packet(true, false);
             return None;
         }
-        let topic = std::str::from_utf8(&publish.topic).ok()?;
+        let topic = std::str::from_utf8(&publish.topic)
+            .inspect_err(|_| stats.packet(true, false))
+            .ok()?;
         let levels: Vec<_> = topic.split('/').collect();
         let mappings: Vec<_> = self
             .subscribe
@@ -409,9 +429,14 @@ impl Mqtt {
         let fields = payload
             .filter(|_| matches(Extract::Json))
             .and_then(json::Fields::parse);
-        let decode = |kind| {
+        let mut decode_error = (matches(Extract::Raw) && payload.is_none())
+            || (matches(Extract::Json) && fields.is_none());
+        let mut decode = |kind| {
             if matches(kind) {
-                sml::decode(&publish.payload, kind == Extract::SmlHex).unwrap_or_default()
+                sml::decode(&publish.payload, kind == Extract::SmlHex).unwrap_or_else(|| {
+                    decode_error = true;
+                    Vec::new()
+                })
             } else {
                 Vec::new()
             }
@@ -458,7 +483,9 @@ impl Mqtt {
                     .as_ref()
                     .and_then(|selector| fields.as_ref()?.timestamp(selector))
                     .unwrap_or(timestamp);
-                let mut emit = |sample| measurements.extend(metric.sample(source, &sample, time));
+                let mut emit = |sample| {
+                    measurements.extend(metric.sample(source, &sample, time, &mut decode_error))
+                };
                 match subscription.extract {
                     Extract::Raw => {
                         if let Some(text) = payload {
@@ -493,6 +520,9 @@ impl Mqtt {
                     _ => (),
                 }
             }
+        }
+        if decode_error || !expand {
+            stats.packet(decode_error, !expand);
         }
         (!measurements.is_empty()).then_some(MeasurementBatch {
             received_at,

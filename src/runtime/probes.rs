@@ -1,18 +1,28 @@
 //! Optional, bounded HTTP/1 listener for kubelet. No remote health checks.
-use super::health::Health;
+use super::{health::Health, metrics::Metrics};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode, body::Incoming, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use std::sync::Arc;
 use std::{convert::Infallible, time::Duration};
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
 fn response(
     health: &Health,
+    metrics: &Metrics,
     request: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    if request.method() == Method::GET && request.uri().path() == "/metrics" {
+        let mut reply = Response::new(Full::new(Bytes::from(metrics.render())));
+        reply.headers_mut().insert(
+            hyper::header::CONTENT_TYPE,
+            hyper::header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        return Ok(reply);
+    }
     let state = health.probes();
     let status = match (request.method(), request.uri().path()) {
         (&Method::GET, "/health/live" | "/healthcheck") if state.live => StatusCode::OK,
@@ -32,7 +42,12 @@ fn response(
     Ok(reply)
 }
 
-pub(super) async fn serve(listener: TcpListener, health: Health) -> Result<(), &'static str> {
+pub(super) async fn serve(
+    listener: TcpListener,
+    health: Health,
+    metrics: Metrics,
+) -> Result<(), &'static str> {
+    let metrics = Arc::new(metrics);
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -50,8 +65,9 @@ pub(super) async fn serve(listener: TcpListener, health: Health) -> Result<(), &
                     }
                 };
                 let state = health.clone();
+                let metrics = metrics.clone();
                 clients.spawn(async move {
-                    let service = service_fn(move |request| std::future::ready(response(&state, request)));
+                    let service = service_fn(move |request| std::future::ready(response(&state, &metrics, request)));
                     let connection = http1::Builder::new().keep_alive(false).max_headers(32).max_buf_size(8192)
                         .serve_connection(TokioIo::new(stream), service);
                     // A client disconnect or slow request is not a worker failure.

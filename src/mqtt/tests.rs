@@ -44,9 +44,10 @@ async fn complete_current_suback_required_even_with_early_publishes() {
     };
     let mut tasks = Supervisor::default();
     let health = tasks.health();
+    let stats = crate::runtime::metrics::Source::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     tasks.source(|worker| {
-        run(source, worker, move |batch| {
+        run_observed(source, worker, stats.clone(), move |batch| {
             tx.try_send(batch.measurements[0].value.clone())
                 .map_err(|_| "unexpected publish")
         })
@@ -57,6 +58,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         assert!(health.probes().ready);
         first.write_all(&publish).await.unwrap();
         assert_eq!(rx.recv().await, Some(Value::from(7_i64)));
+        assert!(!stats.connected());
         first.write_all(&[0x90, 4, 0, id, 1, 0x80]).await.unwrap();
         assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
         skip(1).await;
@@ -64,6 +66,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         second.write_all(&[0x90, 4, 0, id, 2, 1]).await.unwrap();
         second.write_all(&publish).await.unwrap();
         assert_eq!(rx.recv().await, Some(Value::from(7_i64)));
+        assert!(stats.connected());
         for _ in 0..4 {
             skip(11).await;
             assert_eq!(second.read_u16().await.unwrap(), 0xc000);
@@ -72,6 +75,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         }
         drop(second);
         let (mut third, _) = peer(&listener).await;
+        assert!(!stats.connected());
         // A previous connection's complete grant cannot outlive that socket.
         skip(4).await;
         third.write_all(&publish).await.unwrap();
@@ -85,6 +89,35 @@ async fn complete_current_suback_required_even_with_early_publishes() {
         .await
         .unwrap();
     assert_eq!(result, Ok(()));
+}
+
+#[tokio::test]
+async fn cancelling_a_subscribed_source_clears_its_gauge() {
+    use crate::{Component, runtime::Supervisor};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config("- topics: [a]\n  metric: a\n- topics: [b]\n  metric: b\n  qos: 1");
+    config.mqtt_port = Some(Port(listener.local_addr().unwrap().port()));
+    let stats = crate::runtime::metrics::Source::default();
+    let mut tasks = Supervisor::default();
+    let source = Component {
+        id: "test".into(),
+        config,
+    };
+    tasks.source(|worker| run_observed(source, worker, stats.clone(), |_| Ok(())));
+    let mut socket = None;
+    let shutdown = async {
+        let (mut client, id) = peer(&listener).await;
+        client.write_all(&[0x90, 4, 0, id, 2, 1]).await.unwrap();
+        socket = Some(client);
+        while !stats.connected() {
+            tokio::task::yield_now().await;
+        }
+    };
+    time::timeout(Duration::from_secs(5), tasks.run(shutdown))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stats.connected());
 }
 
 fn decode(text: &str) -> Result<Mqtt, Vec<hdb_config::Diagnostic>> {

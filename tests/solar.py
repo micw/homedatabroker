@@ -83,6 +83,8 @@ class Collector(BaseHTTPRequestHandler):
             entries = self.server.posts.setdefault(self.path, [])
             fail = self.path == PRIMARY and not entries
             entries.append((monotonic(), self.headers, body))
+        if fail:
+            self.server.release_primary.wait(timeout=8)
         self.send_response(503 if fail else 204)
         if fail:
             self.send_header("Retry-After", "2")
@@ -106,6 +108,9 @@ class Solar(unittest.TestCase):
         self.server = ThreadingHTTPServer((HOST, 0), Collector)
         self.server.posts = {PRIMARY: [], MIRROR: []}
         self.server.lock = threading.Lock()
+        self.server.release_primary = threading.Event()
+        self.server.release_primary.set()
+        self.addCleanup(self.server.release_primary.set)
         self.addCleanup(self.server.server_close)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.shutdown)
@@ -180,6 +185,38 @@ class Solar(unittest.TestCase):
             finally:
                 client.close()
 
+    def scrape(self):
+        client = HTTPConnection(HOST, self.health, timeout=1)
+        try:
+            client.request("GET", "/metrics")
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get_content_type(), "text/plain")
+            self.assertEqual(response.headers.get_param("version"), "0.0.4")
+            text = response.read().decode()
+        finally:
+            client.close()
+        self.assertTrue(text.endswith("\n"))
+        for marker in ("synthetic-secret", AUTH.split()[1], PRIMARY, "solar", "mirror", "WR17",
+                       "not-a-number", "steckdose", "9007199254740993", HOST):
+            self.assertNotIn(marker, text)
+        self.assertNotRegex(text, r"\b(vm|sun|incomplete|sockets|debug)\b")
+        samples = {}
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            series, value = line.split()
+            self.assertTrue(series.endswith("}"), series)
+            name, labels = series[:-1].split("{")
+            # Label order is immaterial. Only configuration indices and fixed categories.
+            fields = sorted(labels.split(","), key=lambda s: s.startswith(("reason=", "result=")))
+            key = name + "{" + ",".join(fields) + "}"
+            self.assertRegex(key, r'^hdb_(source_[a-z_]+\{source="0"|output_[a-z_]+\{output="[01]")'
+                                  r'(,(reason|result)="[a-z_]+")?\}$')
+            self.assertNotIn(key, samples)
+            samples[key] = float(value)
+        return samples
+
     def test_backpressure_and_recovery(self):
         # An absent broker at startup and a stalled collector must not gate probes.
         self.yaml.write_text(config(self.port, self.server.server_port).replace(
@@ -199,17 +236,53 @@ class Solar(unittest.TestCase):
                 return False
 
         self.until(ready, 'local readiness before MQTT startup')
+        self.assertEqual(self.scrape()['hdb_source_connected{source="0"}'], 0)
+        for method in ("POST", "HEAD"):
+            client = HTTPConnection(HOST, self.health, timeout=1)
+            try:
+                client.request(method, "/metrics")
+                self.assertEqual(client.getresponse().status, 404, method)
+            finally:
+                client.close()
         self.mosquitto()
         self.subscribed()
+        # Hold the first request open until we have observed the full queue.
+        self.server.release_primary.clear()
         for value in range(1, 6):
             self.publish('WR17/01/power', str(value))
         self.until(lambda: self.counts()[MIRROR] == 5, 'unaffected output')
         self.until(lambda: 'ERROR queue drop' in self.app_log.read_text(), 'overflow report')
         self.healthy()
+        self.until(lambda: self.counts()[PRIMARY] == 1, 'in-flight request')
+        oldest = 'hdb_output_queue_oldest_seconds{output="0"}'
+        self.until(lambda: self.scrape()[oldest] > 0, 'oldest in-flight delivery age')
+        full = self.scrape()
+        self.assertEqual(full['hdb_source_connected{source="0"}'], 1)
+        self.assertEqual(full['hdb_source_measurements_total{source="0"}'], 5)
+        self.assertEqual(full['hdb_output_queue_batches{output="0"}'], 2)
+        self.assertGreater(full['hdb_output_queue_bytes{output="0"}'], 0)
+        self.assertEqual(full['hdb_output_dropped_batches_total{output="0"}'], 3)
+        self.assertEqual(full['hdb_output_measurements_total{output="0",result="dropped"}'], 3)
+        self.assertEqual(full['hdb_output_dropped_batches_total{output="1"}'], 0)
+        self.server.release_primary.set()
         self.until(lambda: self.counts()[PRIMARY] == 3, 'successful retry and buffered delivery')
         self.publish('WR17/01/power', '6')
         self.until(lambda: self.counts()[PRIMARY] == 4, 'recovered destination')
         self.until(lambda: 'queue recovered' in self.app_log.read_text(), 'recovery report')
+
+        def drained():
+            snapshot = self.scrape()
+            return all(snapshot[f'hdb_output_queue_batches{{output="{i}"}}'] == 0 for i in (0, 1))
+
+        self.until(drained, 'both outputs settled')
+        settled = self.scrape()
+        self.assertEqual(settled[oldest], 0)
+        self.assertEqual(settled['hdb_output_queue_bytes{output="0"}'], 0)
+        self.assertEqual(settled['hdb_output_requests_total{output="0"}'], 4)
+        self.assertEqual(settled['hdb_output_retries_total{output="0"}'], 1)
+        self.assertEqual(settled['hdb_output_retries_total{output="1"}'], 0)
+        self.assertEqual(settled['hdb_output_measurements_total{output="0",result="accepted"}'], 3)
+        self.assertEqual(settled['hdb_output_measurements_total{output="1",result="accepted"}'], 6)
         self.app.terminate()
         self.assertEqual(self.app.wait(timeout=4), 0)
         for path, expected in [(PRIMARY, [1, 1, 2, 6]), (MIRROR, list(range(1, 7)))]:
@@ -268,6 +341,11 @@ class Solar(unittest.TestCase):
         send('{"Time":"2024-01-01T00:00:01Z","ENERGY":'
              '{"Power":-1.2300e-2,"Total":1e-1024,"Voltage":5e-324}}')
         self.until(lambda: self.counts()[MIRROR] >= 2, "valid decimal siblings")
+        accepted = 'hdb_output_measurements_total{output="0",result="accepted"}'
+        self.until(lambda: self.scrape()[accepted] == 4, "four accepted decimal siblings")
+        snapshot = self.scrape()
+        self.assertEqual(snapshot['hdb_source_measurements_total{source="0"}'], 6)
+        self.assertEqual(snapshot['hdb_output_measurements_total{output="0",result="invalid"}'], 2)
         self.app.terminate()
         self.assertEqual(self.app.wait(timeout=3), 0)
         labels = '{meter="01",type="steckdose"}'
@@ -358,12 +436,19 @@ class Solar(unittest.TestCase):
         self.assertGreaterEqual(primary[1][0] - primary[0][0], 1.95, "ignored Retry-After")
         self.assertEqual(primary[0][2], primary[1][2], "retry changed the body")
 
+        connected = 'hdb_source_connected{source="0"}'
+        sessions = 'hdb_source_errors_total{source="0",reason="session"}'
+        online = self.scrape()
+        self.assertEqual(online[connected], 1)
         self.publisher.disconnect()
         broker.terminate()
         broker.wait(timeout=3)
+        self.until(lambda: self.scrape()[connected] == 0, 'MQTT disconnection')
+        self.assertGreater(self.scrape()[sessions], online[sessions])
         self.healthy()
         self.mosquitto()
         self.subscribed()
+        self.until(lambda: self.scrape()[connected] == 1, 'MQTT resubscription')
         self.publish("WR17/01/power", "428.5")
         self.until(lambda: self.counts()[MIRROR] >= 7, "measurement after resubscribe")
         self.assertEqual(len(primary), 4, "expected a partial primary batch")
