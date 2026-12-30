@@ -143,10 +143,18 @@ impl Config for LabelTemplates {
                 );
                 return None;
             }
-            let template = Template::parse(&value)
-                .map_err(|why| c.error(errors, why))
-                .ok()?;
-            entries.insert(key.into(), template);
+            match Template::parse(&value) {
+                Ok(template) => {
+                    entries.insert(key.into(), template);
+                }
+                Err(why) => {
+                    // The string map already checked key types and duplicates.
+                    c.clone()
+                        .fields(&mut Errors::default())?
+                        .location(&key)
+                        .error(errors, why);
+                }
+            }
         }
         Some(Self(entries))
     }
@@ -208,8 +216,12 @@ impl SubscriptionConfig {
         if let Some(t) = unit {
             self.check_template(t, &at.unit, errors);
         }
-        for t in labels.0.values() {
-            self.check_template(t, &at.labels, errors);
+        if !labels.0.is_empty()
+            && let Some(fields) = at.labels.clone().fields(&mut Errors::default())
+        {
+            for (name, t) in &labels.0 {
+                self.check_template(t, &fields.location(name), errors);
+            }
         }
     }
 

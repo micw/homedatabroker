@@ -39,6 +39,13 @@ fn device_time(text: &str, zone: &TimeZone) -> Option<SystemTime> {
     {
         return None;
     }
+    // Do not let Jiff round fractional offset seconds before checking the range.
+    let clock = text.get(11..)?.split('[').next()?;
+    if let Some((_, offset)) = clock.split_once(['+', '-', '−'])
+        && offset.contains(['.', ','])
+    {
+        return None;
+    }
     let parts = Pieces::parse(text).ok()?;
     let dt = parts.date().to_datetime(parts.time()?);
     // Explicit offsets win. Avoid looking up arbitrary zone names from the wire.
@@ -76,6 +83,8 @@ fn berlin_gap_overlap_and_absolute_instants() {
         "2024-01-01T10:00:60",
         "2024-01-01T10:00:00+24:00",
         "2024-01-01T10:00:00-18:01",
+        "2024-01-01T10:00:00+18:00:00.1",
+        "2024-01-01T10:00:00-18:00:00.1",
     ] {
         assert_eq!(device_time(bad, &berlin), None);
     }

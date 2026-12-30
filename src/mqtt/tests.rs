@@ -421,6 +421,16 @@ fn ambiguous_and_empty_mappings_fail_at_the_subscription() {
 }
 
 #[test]
+fn label_diagnostics_mark_the_offending_value() {
+    let errors = decode("mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metrics:\n    - name: x\n      labels:\n        type: test\n        room: $(JSON:x)\n        id: $(TOPIC:2)").err().unwrap();
+    assert_eq!(errors.len(), 2);
+    for (key, line) in [("room", 8), ("id", 9)] {
+        assert!(errors.iter().any(|e| e.line == line
+            && e.path == format!("sources[0].subscribe[0].metrics[0].labels.{key}")));
+    }
+}
+
+#[test]
 fn list_diagnostics_point_at_each_invalid_mapping_field() {
     let errors=decode("mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  metrics:\n    - name: ok\n    - name: ''\n    - name: z\n      value: bad\n    - name: x\n      unit: $(JSON:field)\n      time: $(JSON:Time)\n    - name: $(TOPIC:2)").err().unwrap();
     let marks: Vec<_> = errors
