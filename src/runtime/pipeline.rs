@@ -1,6 +1,14 @@
 //! Wire configured sources, scheduled sums and independent output workers.
-use super::{Supervisor, WorkerResult, dispatch, dummy::Generator, health::Worker, metrics, queue};
-use crate::{Plan, measurement::MeasurementBatch, routing::Router};
+use super::metrics::Counters;
+use super::{
+    Supervisor, WorkerResult, dispatch_to, dummy::Generator, health::Worker, metrics, queue,
+};
+use crate::{
+    Plan,
+    measurement::{MeasurementBatch, MetricKey},
+    mqtt::latest,
+    routing::Router,
+};
 use std::{
     collections::HashMap,
     future::Future,
@@ -35,6 +43,20 @@ fn preflight(plan: &Plan) -> WorkerResult {
             crate::Output::Console(config) => {
                 for metric in &config.metrics {
                     *routes.entry(metric.source.clone()).or_insert(0usize) += 1;
+                }
+            }
+            crate::Output::Mqtt(config) => {
+                if plan.sources.iter().any(
+                    |source| matches!(&source.config,crate::Source::Mqtt(m) if config.overlaps(m)),
+                ) {
+                    return Err(
+                        "MQTT output topic matches a local subscription on the same endpoint",
+                    );
+                }
+                for rule in &config.routes {
+                    *routes
+                        .entry(format!("{}.{}", rule.source_id(), rule.metric_name()))
+                        .or_insert(0usize) += 1;
                 }
             }
             crate::Output::OpenMetrics(config) => {
@@ -135,27 +157,33 @@ pub async fn run_with_probes(
     let mut outputs = HashMap::new();
     let mut stats = Vec::new();
     for (index, output) in plan.outputs.into_iter().enumerate() {
-        let (batches, bytes) = match &output.config {
-            crate::Output::Console(_) => (64, 1024 * 1024),
-            crate::Output::OpenMetrics(config) => config.limits(),
-        };
-        let (sender, receiver, counters) = queue::channel(batches, bytes)?;
-        telemetry.output(
-            matches!(&output.config, crate::Output::OpenMetrics(_)),
-            counters.clone(),
-        );
-        stats.push((output.id.clone(), counters));
-        outputs.insert(output.id.clone(), sender.with_id(&output.id));
-        match output.config {
+        let (sender, counters) = match output.config {
             crate::Output::Console(_) => {
+                let (tx, rx, counters) = queue::channel(64, 1024 * 1024)?;
                 let writer = console_thread()?;
-                tasks.output(|worker| console(worker, receiver, writer));
+                tasks.output(|worker| console(worker, rx, writer));
+                (
+                    Sink::Fifo(tx.with_id(&output.id)),
+                    Counters::Console(counters),
+                )
             }
             crate::Output::OpenMetrics(config) => {
+                let (n, bytes) = config.limits();
+                let (tx, rx, counters) = queue::channel(n, bytes)?;
                 let sink = config.prepare()?.with_index(index);
-                tasks.output(|worker| sink.run(worker, receiver));
+                tasks.output(|worker| sink.run(worker, rx));
+                (Sink::Fifo(tx.with_id(&output.id)), Counters::Http(counters))
             }
-        }
+            crate::Output::Mqtt(config) => {
+                let (tx, rx, counters) = config.channel();
+                let routes = config.routes.clone();
+                tasks.output(|worker| config.run(index, worker, rx, counters.clone()));
+                (Sink::Latest(tx, routes), Counters::Mqtt(counters))
+            }
+        };
+        telemetry.output(counters.clone());
+        stats.push((output.id.clone(), counters));
+        outputs.insert(output.id, sender);
     }
     let ingress = Ingress {
         router,
@@ -164,7 +192,15 @@ pub async fn run_with_probes(
     };
     if !sum_stats.is_empty() {
         let sink = ingress.clone();
-        tasks.source(|worker| program.run(worker, sum_stats, move |batch| sink.forward(&batch)));
+        let clear = ingress.clone();
+        tasks.source(|worker| {
+            program.run(
+                worker,
+                sum_stats,
+                move |batch| sink.forward(&batch),
+                move |key| clear.unavailable(key),
+            )
+        });
     }
     for (generator, source_stats) in generators {
         tasks.source(|worker| produce(worker, generator, source_stats, ingress.clone()));
@@ -196,17 +232,18 @@ pub async fn run_with_probes(
     };
     let mut report = String::new();
     for (id, counters) in stats {
-        let s = counters.snapshot();
+        let s = counters.telemetry().0;
         if s.dropped_batches != 0
             || s.unsent_samples != 0
             || s.unknown_samples != 0
+            || s.expired_samples != 0
             || s.invalid_samples != 0
             || s.rejected_samples != 0
             || s.oversize_samples != 0
         {
             report.push_str(&format!(
-                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={} rejected_samples={} invalid_samples={} oversize_samples={}\n",
-                id.escape_debug(), s.dropped_batches, s.dropped_samples, s.unsent_samples, s.unknown_samples, s.rejected_samples, s.invalid_samples, s.oversize_samples
+                "output {}: dropped_batches={} dropped_samples={} unsent_samples={} unknown_samples={} rejected_samples={} invalid_samples={} oversize_samples={} expired_samples={} superseded_samples={}\n",
+                id.escape_debug(), s.dropped_batches, s.dropped_samples, s.unsent_samples, s.unknown_samples, s.rejected_samples, s.invalid_samples, s.oversize_samples,s.expired_samples,s.superseded_samples
             ));
         }
     }
@@ -256,10 +293,15 @@ async fn probe_failure_does_not_cancel_drain() {
     drained.await.unwrap();
 }
 
+enum Sink {
+    Fifo(queue::Sender),
+    Latest(latest::Sender, Vec<crate::routing::Rule>),
+}
+
 #[derive(Clone)]
 struct Ingress {
     router: Arc<Router>,
-    outputs: Arc<HashMap<String, queue::Sender>>,
+    outputs: Arc<HashMap<String, Sink>>,
     inputs: Arc<crate::aggregation::Inputs>,
 }
 
@@ -275,7 +317,27 @@ impl Ingress {
     }
 
     fn forward(&self, batch: &MeasurementBatch) -> WorkerResult {
-        dispatch(&self.outputs, self.router.route(batch))
+        dispatch_to(self.router.route(batch), |id, batch| {
+            self.outputs.get(id).map(|s| match s {
+                Sink::Fifo(tx) => tx.try_send(batch),
+                Sink::Latest(tx, _) => tx.try_send(batch),
+            })
+        })
+    }
+
+    fn unavailable(&self, key: &MetricKey) {
+        for sink in self.outputs.values() {
+            if let Sink::Latest(tx, routes) = sink {
+                for rule in routes {
+                    if rule.source_id() == key.source.0
+                        && rule.metric_name() == key.name.0
+                        && let Some(topic) = &rule.name
+                    {
+                        tx.clear(topic);
+                    }
+                }
+            }
+        }
     }
 }
 

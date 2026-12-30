@@ -1,7 +1,10 @@
-//! MQTT 3.1.1 RAW, JSON and SML input. One PUBLISH is one acquisition, even when
+//! MQTT 3.1.1 RAW, JSON and SML input and latest-only output. One PUBLISH is one acquisition, even when
 //! several subscription mappings match. Remote state never gates readiness.
 mod connection;
 mod json;
+pub(crate) mod latest;
+mod publish;
+pub use publish::Publisher;
 mod mapping;
 mod sml;
 #[cfg(test)]

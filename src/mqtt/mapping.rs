@@ -385,7 +385,7 @@ impl Metric {
 
 // The library's matches() excludes even explicit $SYS subscriptions. MQTT only
 // excludes these names when the filter starts with a wildcard.
-fn matches(filter: &str, levels: &[&str]) -> bool {
+pub(super) fn matches(filter: &str, levels: &[&str]) -> bool {
     if levels.first().is_some_and(|s| s.starts_with('$')) && filter.starts_with(['+', '#']) {
         return false;
     }

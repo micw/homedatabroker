@@ -95,10 +95,25 @@ pub(super) enum Kind {
     Modbus,
 }
 
+#[derive(Clone)]
+pub(super) enum Counters {
+    Console(queue::Stats),
+    Http(queue::Stats),
+    Mqtt(crate::mqtt::latest::Stats),
+}
+impl Counters {
+    pub(super) fn telemetry(&self) -> (queue::Snapshot, std::time::Duration) {
+        match self {
+            Self::Console(s) | Self::Http(s) => s.telemetry(),
+            Self::Mqtt(s) => s.telemetry(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     sources: Vec<(Kind, Source)>,
-    outputs: Vec<(bool, queue::Stats)>,
+    outputs: Vec<Counters>,
 }
 
 impl Metrics {
@@ -108,8 +123,8 @@ impl Metrics {
         counters
     }
 
-    pub(super) fn output(&mut self, http: bool, stats: queue::Stats) {
-        self.outputs.push((http, stats));
+    pub(super) fn output(&mut self, stats: Counters) {
+        self.outputs.push(stats);
     }
 
     pub(super) fn render(&self) -> String {
@@ -121,7 +136,7 @@ impl Metrics {
         let outputs: Vec<_> = self
             .outputs
             .iter()
-            .map(|(http, s)| (*http, s.telemetry()))
+            .map(|s| (matches!(s, Counters::Http(_)), s.telemetry()))
             .collect();
         let mut text = String::new();
         header(
@@ -214,6 +229,23 @@ impl Metrics {
                 }
             }
         }
+        if self.outputs.iter().any(|o| matches!(o, Counters::Mqtt(_))) {
+            header(
+                &mut text,
+                "hdb_output_connected",
+                "gauge",
+                "MQTT output session acknowledged by broker.",
+            );
+            for (i, (_, (s, _))) in outputs.iter().enumerate() {
+                if matches!(self.outputs[i], Counters::Mqtt(_)) {
+                    let _ = writeln!(
+                        text,
+                        "hdb_output_connected{{output=\"{i}\"}} {}",
+                        u8::from(s.mqtt_connected)
+                    );
+                }
+            }
+        }
         let mut output_family = |name: &str,
                                  kind: &str,
                                  help: &str,
@@ -289,7 +321,16 @@ impl Metrics {
                 ("rejected", s.rejected_samples),
                 ("unsent", s.unsent_samples),
                 ("unknown", s.unknown_samples),
-            ] {
+            ]
+            .into_iter()
+            .chain(
+                [
+                    ("superseded", s.superseded_samples),
+                    ("expired", s.expired_samples),
+                ]
+                .into_iter()
+                .filter(|_| matches!(self.outputs[i], Counters::Mqtt(_))),
+            ) {
                 let _ = writeln!(
                     text,
                     "hdb_output_measurements_total{{output=\"{i}\",result=\"{result}\"}} {n}"
@@ -314,7 +355,11 @@ fn mixed_plan_indices_and_categories_are_stable_across_scrapes() {
     mqtt.subscribed();
     for http in [false, true] {
         let (_, _, stats) = queue::channel(10, 1024).unwrap();
-        metrics.output(http, stats);
+        metrics.output(if http {
+            Counters::Http(stats)
+        } else {
+            Counters::Console(stats)
+        });
     }
     let text = metrics.render();
     assert_eq!(text, metrics.render());

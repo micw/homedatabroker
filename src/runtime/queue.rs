@@ -26,6 +26,9 @@ pub struct Snapshot {
     pub dropped_batches: u64,
     pub dropped_samples: u64,
     pub invalid_samples: u64,
+    pub superseded_samples: u64,
+    pub expired_samples: u64,
+    pub mqtt_connected: bool,
     /// Valid lines rejected locally because the encoded delivery exceeds the body limit.
     pub oversize_samples: u64,
     pub accepted_samples: u64,

@@ -37,7 +37,7 @@ fn sample(name: &str, value: &str) -> Measurement {
 
 fn tick(program: &mut Program, due: &[bool], at: Instant) -> Vec<(String, String)> {
     let stats = vec![metrics::Source::default(); due.len()];
-    let batch = program.evaluate(due, at, SystemTime::UNIX_EPOCH, &stats);
+    let batch = program.evaluate(due, at, SystemTime::UNIX_EPOCH, &stats, |_| {});
     batch
         .measurements
         .into_iter()

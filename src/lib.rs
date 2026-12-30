@@ -53,6 +53,11 @@ impl Plan {
                         router.add(&output.id, rule);
                     }
                 }
+                Output::Mqtt(publisher) => {
+                    for rule in &publisher.routes {
+                        router.add(&output.id, rule.clone());
+                    }
+                }
                 Output::OpenMetrics(http) => {
                     for rule in &http.metrics {
                         router.add(&output.id, rule.clone());
@@ -65,6 +70,7 @@ impl Plan {
 }
 
 pub enum Output {
+    Mqtt(mqtt::Publisher),
     Console(Console),
     OpenMetrics(Box<http::OpenMetrics>),
 }
@@ -288,6 +294,16 @@ impl Loader {
                     self.plan.sources.push(Component {
                         id,
                         config: Source::Mqtt(config),
+                    });
+                }
+            }
+            ("outputs", Some("mqtt")) => {
+                if let (Some(id), Some(config)) =
+                    (id, mqtt::Publisher::decode_fields(fields, errors))
+                {
+                    self.plan.outputs.push(Component {
+                        id,
+                        config: Output::Mqtt(config),
                     });
                 }
             }

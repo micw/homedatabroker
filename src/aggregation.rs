@@ -176,6 +176,7 @@ impl Program {
         received_at: Instant,
         timestamp: SystemTime,
         stats: &[metrics::Source],
+        clear: impl Fn(&MetricKey),
     ) -> MeasurementBatch {
         let physical = self
             .inputs
@@ -227,6 +228,7 @@ impl Program {
                 });
             } else {
                 counters.unavailable(!missing);
+                clear(&node.key);
             }
         }
         MeasurementBatch {
@@ -240,6 +242,7 @@ impl Program {
         worker: Worker,
         stats: Vec<metrics::Source>,
         emit: impl Fn(MeasurementBatch) -> WorkerResult,
+        clear: impl Fn(&MetricKey),
     ) -> WorkerResult {
         let start = SystemTime::now();
         let mut deadlines: Vec<_> = self
@@ -257,7 +260,7 @@ impl Program {
                 continue;
             }
             let due: Vec<_> = deadlines.iter().map(|&deadline| deadline <= now).collect();
-            let batch = self.evaluate(&due, Instant::now(), now, &stats);
+            let batch = self.evaluate(&due, Instant::now(), now, &stats, &clear);
             if !batch.measurements.is_empty() {
                 emit(batch)?;
             }

@@ -63,9 +63,18 @@ pub fn dispatch(
     outputs: &HashMap<String, queue::Sender>,
     deliveries: Vec<Delivery>,
 ) -> WorkerResult {
+    dispatch_to(deliveries, |id, batch| {
+        outputs.get(id).map(|tx| tx.try_send(batch))
+    })
+}
+
+fn dispatch_to(
+    deliveries: Vec<Delivery>,
+    send: impl Fn(&str, crate::measurement::MeasurementBatch) -> Option<Result<(), queue::Reject>>,
+) -> WorkerResult {
     let mut result = Ok(());
     for Delivery { output_id, batch } in deliveries {
-        match outputs.get(&output_id).map(|tx| tx.try_send(batch)) {
+        match send(&output_id, batch) {
             Some(Ok(()) | Err(queue::Reject::Full | queue::Reject::Oversize)) => (),
             Some(Err(queue::Reject::Closed)) => result = Err("output closed"),
             None => result = Err("unconfigured output"),
