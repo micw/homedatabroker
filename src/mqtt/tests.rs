@@ -100,7 +100,7 @@ fn decode(text: &str) -> Result<Mqtt, Vec<hdb_config::Diagnostic>> {
     errors.finish(config).map(Option::unwrap)
 }
 
-fn config(mappings: &str) -> Mqtt {
+pub(super) fn config(mappings: &str) -> Mqtt {
     let config = decode(&format!("mqttHost: 127.0.0.1\nsubscribe:\n{mappings}")).unwrap();
     config.validate().unwrap();
     config
@@ -108,7 +108,7 @@ fn config(mappings: &str) -> Mqtt {
 
 #[test]
 fn reject_invalid_fields_at_their_yaml_paths() {
-    let errors = decode("mqttHost: mqtt\nmqttPort: 0\nsubscribe:\n- topics: ['a/#/b', 'prefix+', '']\n  metric: $(TOPIC:0)\n  unit: $(TOPIC:x)\n  extract: SML\n  qos: 3\n  retained: true\n  labels: {id: 1, id: 2}").err().unwrap();
+    let errors = decode("mqttHost: mqtt\nmqttPort: 0\nsubscribe:\n- topics: ['a/#/b', 'prefix+', '']\n  metric: $(TOPIC:0)\n  unit: $(TOPIC:x)\n  extract: UNKNOWN\n  qos: 3\n  retained: true\n  labels: {id: 1, id: 2}").err().unwrap();
     for suffix in [
         "mqttPort",
         "topics[0]",
@@ -129,6 +129,24 @@ fn reject_invalid_fields_at_their_yaml_paths() {
     for metric in ["''", "$(TOPIC:2)", "$(UNIT)"] {
         let errors = decode(&format!(
             "mqttHost: mqtt\nsubscribe: [{{topics: [single], metric: {metric}}}]"
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(errors[0].path, "sources[0].subscribe[0].metric");
+    }
+}
+
+#[test]
+fn reject_cross_extractor_placeholders_before_opening_a_socket() {
+    for (extract, field) in [
+        ("RAW", "$(SML:NAME)"),
+        ("JSON", "$(SML:OBIS)"),
+        ("SML", "$(JSON:x)"),
+        ("SML_HEX", "$(KEY)"),
+        ("SML", "$(PAYLOAD)"),
+    ] {
+        let errors = decode(&format!(
+            "mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  extract: {extract}\n  metric: {field}"
         ))
         .err()
         .unwrap();

@@ -334,6 +334,7 @@ dependencies = [
  "rumqttc-v4-next",
  "rustls",
  "serde_json",
+ "sml-kit",
  "tokio",
 ]
 
@@ -1129,6 +1130,12 @@ name = "smallvec"
 version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
+
+[[package]]
+name = "sml-kit"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcf5a694ca3056121a9106c0e58b48ab9e63b52e61138ac224fc376aa531b208"
 
 [[package]]
 name = "socket2"

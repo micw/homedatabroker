@@ -1,6 +1,6 @@
 use super::{
     Extract, Filter, Locations, MAX_FIELD, MAX_TOPIC, MetricConfig, Mqtt, Retained,
-    SubscriptionConfig, json,
+    SubscriptionConfig, json, sml,
 };
 use crate::measurement::{
     Labels, Measurement, MeasurementBatch, MetricKey, MetricName, SourceId, Value,
@@ -16,9 +16,11 @@ use std::{
 #[derive(Default, Clone)]
 pub(super) struct Template(Arc<[Part]>);
 
+#[derive(Clone, Copy)]
 struct Input<'a> {
     levels: &'a [&'a str],
-    payload: &'a str,
+    payload: Option<&'a str>,
+    reading: Option<&'a sml::Reading>,
     fields: Option<&'a json::Fields>,
     entry: Option<(&'a str, &'a str)>,
 }
@@ -31,6 +33,9 @@ enum Part {
     Field(String),
     Payload,
     Value,
+    Unit,
+    SmlName,
+    SmlObis,
 }
 
 impl Template {
@@ -52,7 +57,9 @@ impl Template {
                 .ok_or("unterminated MQTT placeholder")?;
             text = rest;
             match name {
-                "UNIT" => {} // RAW supplies no unit.
+                "UNIT" => parts.push(Part::Unit),
+                "SML:NAME" => parts.push(Part::SmlName),
+                "SML:OBIS" => parts.push(Part::SmlObis),
                 "VALUE" => parts.push(Part::Value),
                 "KEY" => parts.push(Part::Key),
                 "JSON:KEY" => parts.push(Part::LegacyKey),
@@ -68,9 +75,7 @@ impl Template {
                         .and_then(|s| s.parse::<usize>().ok())
                         .and_then(|n| n.checked_sub(1))
                         .filter(|&i| i <= MAX_TOPIC)
-                        .ok_or(
-                            "expected KEY, VALUE, UNIT, PAYLOAD, JSON:field or one-based TOPIC:n",
-                        )?;
+                        .ok_or("invalid MQTT placeholder or TOPIC index")?;
                     parts.push(Part::Topic(index));
                 }
             }
@@ -81,11 +86,14 @@ impl Template {
         Ok(Self(parts.into()))
     }
 
-    fn literal(&self) -> Option<String> {
-        if self.0.iter().all(|p| matches!(p, Part::Literal(_))) {
+    fn literal(&self, extract: Extract) -> Option<String> {
+        if self.0.iter().all(|p| {
+            matches!(p, Part::Literal(_)) || (!extract.is_sml() && matches!(p, Part::Unit))
+        }) {
             self.render(&Input {
                 levels: &[],
-                payload: "",
+                payload: None,
+                reading: None,
                 fields: None,
                 entry: None,
             })
@@ -103,8 +111,14 @@ impl Template {
                 // placeholder contract substitutes an empty string in that case.
                 Part::Topic(i) => input.levels.get(*i).copied().unwrap_or(""),
                 Part::Key | Part::LegacyKey => input.entry?.0,
-                Part::Value => input.entry?.1,
-                Part::Payload => input.payload,
+                Part::Value => match input.reading {
+                    Some(r) => &r.value,
+                    None => input.entry?.1,
+                },
+                Part::Unit => input.reading.map_or("", |r| r.unit.as_str()),
+                Part::SmlName => &input.reading?.name,
+                Part::SmlObis => &input.reading?.obis,
+                Part::Payload => input.payload?,
                 Part::Field(path) => input.fields?.get(path)?,
             };
             if out.len() + next.len() > MAX_FIELD {
@@ -178,12 +192,22 @@ pub(super) fn number(text: &str) -> Option<Value> {
 
 impl SubscriptionConfig {
     fn check_template(&self, t: &Template, at: &Cursor<'_>, errors: &mut Errors) {
-        if self.extract == Extract::Raw
+        if self.extract != Extract::Json
             && t.0
                 .iter()
                 .any(|p| matches!(p, Part::Key | Part::LegacyKey | Part::Field(_)))
         {
             at.error(errors, "KEY and JSON fields require extract: JSON");
+        }
+        if !self.extract.is_sml()
+            && t.0
+                .iter()
+                .any(|p| matches!(p, Part::SmlName | Part::SmlObis))
+        {
+            at.error(errors, "SML fields require extract: SML or SML_HEX");
+        }
+        if self.extract.is_sml() && t.0.iter().any(|p| matches!(p, Part::Payload)) {
+            at.error(errors, "PAYLOAD is only available for RAW or JSON");
         }
         let required =
             t.0.iter()
@@ -210,7 +234,7 @@ impl SubscriptionConfig {
         at: &Locations<'_>,
         errors: &mut Errors,
     ) {
-        if self.extract == Extract::Raw && time.is_some() {
+        if self.extract != Extract::Json && time.is_some() {
             at.time.error(errors, "time requires extract: JSON");
         }
         if let Some(t) = unit {
@@ -238,10 +262,18 @@ impl SubscriptionConfig {
 
 impl MetricConfig {
     pub(super) fn check(&self, cfg: &SubscriptionConfig, at: &Locations<'_>, errors: &mut Errors) {
-        if self.name.literal().is_some_and(|s| s.trim().is_empty()) {
+        if self
+            .name
+            .literal(cfg.extract)
+            .is_some_and(|s| s.trim().is_empty())
+        {
             at.name.error(errors, "empty MQTT metric");
         }
-        if self.value.literal().is_some_and(|s| number(&s).is_none()) {
+        if self
+            .value
+            .literal(cfg.extract)
+            .is_some_and(|s| number(&s).is_none())
+        {
             at.value.error(errors, "expected a finite MQTT value");
         }
         cfg.check_template(&self.name, &at.name, errors);
@@ -282,7 +314,13 @@ impl Metric {
         let mut metric = Self {
             metric: entry.name,
             value: entry.value,
-            unit: entry.unit.or_else(|| cfg.unit.clone()).unwrap_or_default(),
+            unit: entry.unit.or_else(|| cfg.unit.clone()).unwrap_or_else(|| {
+                if cfg.extract.is_sml() {
+                    Template(Arc::new([Part::Unit]))
+                } else {
+                    Template::default()
+                }
+            }),
             time: entry.time.or_else(|| cfg.time.clone()),
             labels: merged,
             iterate: false,
@@ -360,11 +398,10 @@ impl Mqtt {
     pub(super) fn acquisition(&self, source: &str, publish: &Publish) -> Option<MeasurementBatch> {
         let received_at = Instant::now();
         let timestamp = SystemTime::now();
-        if publish.topic.len() > MAX_TOPIC {
+        if publish.topic.len() > MAX_TOPIC || publish.payload.len() > super::MAX_PACKET {
             return None;
         }
         let topic = std::str::from_utf8(&publish.topic).ok()?;
-        let payload = std::str::from_utf8(&publish.payload).ok()?;
         let levels: Vec<_> = topic.split('/').collect();
         let mappings: Vec<_> = self
             .subscribe
@@ -372,49 +409,93 @@ impl Mqtt {
             .filter(|s| !publish.retain || matches!(s.retained, Retained::Accept))
             .filter(|s| s.topics.iter().any(|Filter(f)| matches(f, &levels)))
             .collect();
-        let json = mappings.iter().filter(|s| s.extract == Extract::Json);
-        let fields = if json.clone().next().is_some() {
-            json::Fields::parse(payload)
-        } else {
-            None
+        let matches = |kind| mappings.iter().any(|s| s.extract == kind);
+        let payload = std::str::from_utf8(&publish.payload).ok();
+        let fields = payload
+            .filter(|_| matches(Extract::Json))
+            .and_then(json::Fields::parse);
+        let decode = |kind| {
+            if matches(kind) {
+                sml::decode(&publish.payload, kind == Extract::SmlHex).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         };
-        let mut input = Input {
+        let binary = decode(Extract::Sml);
+        let hex = decode(Extract::SmlHex);
+        let input = Input {
             levels: &levels,
             payload,
             fields: fields.as_ref(),
             entry: None,
+            reading: None,
         };
-        let iterations = json.flat_map(|s| &s.metrics).filter(|m| m.iterate).count();
+        // Preflight every expansion before cloning keys or labels. A bad payload
+        // in one format cannot suppress a valid direct mapping in another.
+        let mut direct = 0;
+        let mut json_iterations = 0;
+        let mut expanded = 0;
+        for s in &mappings {
+            match s.extract {
+                Extract::Raw if payload.is_some() => direct += s.metrics.len(),
+                Extract::Json if fields.is_some() => {
+                    let n = s.metrics.iter().filter(|m| m.iterate).count();
+                    json_iterations += n;
+                    direct += s.metrics.len() - n;
+                }
+                Extract::Sml => expanded += s.metrics.len() * binary.len(),
+                Extract::SmlHex => expanded += s.metrics.len() * hex.len(),
+                _ => (),
+            }
+        }
         let mut numbers = Vec::new();
-        if iterations > 0
+        if json_iterations > 0
             && let Some(fields) = &fields
         {
             numbers.extend(fields.numbers());
         }
-        // Count each packet-wide metric once. Bound expansion before cloning labels.
-        let direct = mappings.iter().map(|s| s.metrics.len()).sum::<usize>() - iterations;
-        if direct + iterations * numbers.len() > 512 {
-            numbers.clear();
-        }
+        let expand = direct + expanded + json_iterations * numbers.len() <= 512;
         let mut measurements = Vec::new();
         for subscription in mappings {
-            if subscription.extract == Extract::Json && fields.is_none() {
-                continue;
-            }
             for metric in &subscription.metrics {
                 let time = metric
                     .time
                     .as_ref()
                     .and_then(|selector| fields.as_ref()?.timestamp(selector))
                     .unwrap_or(timestamp);
-                if subscription.extract == Extract::Json && metric.iterate {
-                    for entry in &numbers {
-                        input.entry = Some(*entry);
-                        measurements.extend(metric.sample(source, &input, time));
+                let mut emit = |sample| measurements.extend(metric.sample(source, &sample, time));
+                match subscription.extract {
+                    Extract::Raw => {
+                        if let Some(text) = payload {
+                            emit(Input {
+                                entry: Some(("", text)),
+                                ..input
+                            });
+                        }
                     }
-                } else {
-                    input.entry = (subscription.extract == Extract::Raw).then_some(("", payload));
-                    measurements.extend(metric.sample(source, &input, time));
+                    Extract::Json if !metric.iterate && fields.is_some() => emit(input),
+                    Extract::Json if expand => {
+                        for &entry in &numbers {
+                            emit(Input {
+                                entry: Some(entry),
+                                ..input
+                            });
+                        }
+                    }
+                    Extract::Sml | Extract::SmlHex if expand => {
+                        let rows = if subscription.extract == Extract::Sml {
+                            &binary
+                        } else {
+                            &hex
+                        };
+                        for reading in rows {
+                            emit(Input {
+                                reading: Some(reading),
+                                ..input
+                            });
+                        }
+                    }
+                    _ => (),
                 }
             }
         }

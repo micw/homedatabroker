@@ -1,8 +1,9 @@
-//! MQTT 3.1.1 RAW and JSON input. One PUBLISH is one acquisition, even when
+//! MQTT 3.1.1 RAW, JSON and SML input. One PUBLISH is one acquisition, even when
 //! several subscription mappings match. Remote state never gates readiness.
 mod connection;
 mod json;
 mod mapping;
+mod sml;
 #[cfg(test)]
 mod tests;
 
@@ -161,6 +162,14 @@ struct Level(QoS);
 enum Extract {
     Raw,
     Json,
+    Sml,
+    SmlHex,
+}
+
+impl Extract {
+    fn is_sml(self) -> bool {
+        matches!(self, Self::Sml | Self::SmlHex)
+    }
 }
 enum Retained {
     Ignore,
@@ -209,8 +218,10 @@ impl Config for Extract {
         match c.scalar(errors)? {
             "RAW" => Some(Self::Raw),
             "JSON" => Some(Self::Json),
+            "SML" => Some(Self::Sml),
+            "SML_HEX" => Some(Self::SmlHex),
             _ => {
-                c.error(errors, "expected RAW or JSON extraction");
+                c.error(errors, "expected RAW, JSON, SML or SML_HEX extraction");
                 None
             }
         }
