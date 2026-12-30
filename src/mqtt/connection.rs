@@ -1,4 +1,4 @@
-use super::{MAX_PACKET, Mqtt};
+use super::{Broker, MAX_PACKET, Mqtt};
 use crate::{
     Component,
     measurement::MeasurementBatch,
@@ -15,13 +15,10 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 const INITIAL: Duration = Duration::from_millis(500);
 const CAP: Duration = Duration::from_secs(10);
 
-impl Mqtt {
+impl Broker {
     pub(super) async fn options(&self) -> Result<MqttOptions, &'static str> {
         let nonce = getrandom::u64().map_err(|_| "cannot generate MQTT client id")?;
-        let port = self
-            .mqtt_port
-            .as_ref()
-            .map_or(if self.mqtt_tls { 8883 } else { 1883 }, |p| p.0);
+        let port = self.port();
         let mut options = MqttOptions::new(format!("hdb{nonce:016x}"), (&self.mqtt_host, port));
         options
             .set_clean_session(true)
@@ -93,7 +90,7 @@ pub(crate) async fn run_observed(
         notice("MQTT: $(JSON:KEY) is deprecated, use $(KEY) for iteration".into());
     }
     let filters = source.config.filters();
-    let options = source.config.options().await?;
+    let options = source.config.broker.options().await?;
     let mut backoff = INITIAL;
     let mut next_notice = Instant::now();
     loop {

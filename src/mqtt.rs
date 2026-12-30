@@ -18,17 +18,70 @@ const MAX_TOPIC: usize = 1024;
 const MAX_FIELD: usize = 256;
 const MAX_PACKET: usize = 64 * 1024;
 
-#[derive(Config)]
 pub struct Mqtt {
-    #[config(non_empty)]
+    broker: Broker,
+    subscribe: Vec<Subscription>,
+}
+
+impl Config for Mqtt {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        Self::decode_fields(c.fields(errors)?, errors)
+    }
+}
+
+impl Record for Mqtt {
+    fn decode_fields(mut f: Fields<'_>, errors: &mut Errors) -> Option<Self> {
+        let broker = Broker::read(&mut f, errors);
+        let subscribe = f.non_empty("subscribe", errors);
+        f.finish(errors);
+        Some(Self {
+            broker: broker?,
+            subscribe: subscribe?,
+        })
+    }
+}
+
+struct Broker {
     mqtt_host: String,
     mqtt_port: Option<Port>,
-    #[config(default = false)]
     mqtt_tls: bool,
     mqtt_username: Option<String>,
     mqtt_password: Option<String>,
-    #[config(non_empty)]
-    subscribe: Vec<Subscription>,
+}
+
+impl Broker {
+    fn validate(&self) -> Result<(), &'static str> {
+        ServerName::try_from(self.mqtt_host.as_str()).map_err(|_| "invalid mqttHost")?;
+        if self
+            .mqtt_username
+            .as_ref()
+            .is_some_and(|s| s.contains('\0') || s.len() > 4096)
+            || self.mqtt_password.as_ref().is_some_and(|s| s.len() > 4096)
+        {
+            return Err("invalid MQTT credentials or credential longer than 4096 bytes");
+        }
+        Ok(())
+    }
+    fn read(f: &mut Fields<'_>, errors: &mut Errors) -> Option<Self> {
+        let host = f.non_empty("mqttHost", errors);
+        let port = f.read("mqttPort", errors);
+        let tls = f.read_or("mqttTls", errors, || false);
+        let user = f.read("mqttUsername", errors);
+        let password = f.read("mqttPassword", errors);
+        Some(Self {
+            mqtt_host: host?,
+            mqtt_port: port?,
+            mqtt_tls: tls?,
+            mqtt_username: user?,
+            mqtt_password: password?,
+        })
+    }
+
+    fn port(&self) -> u16 {
+        self.mqtt_port
+            .as_ref()
+            .map_or(if self.mqtt_tls { 8883 } else { 1883 }, |p| p.0)
+    }
 }
 
 struct Subscription {
@@ -245,15 +298,7 @@ impl Config for Retained {
 impl Mqtt {
     /// Check cross-field constraints before opening a connection.
     pub fn validate(&self) -> Result<(), &'static str> {
-        ServerName::try_from(self.mqtt_host.as_str()).map_err(|_| "invalid mqttHost")?;
-        if self
-            .mqtt_username
-            .as_ref()
-            .is_some_and(|s| s.contains('\0') || s.len() > 4096)
-            || self.mqtt_password.as_ref().is_some_and(|s| s.len() > 4096)
-        {
-            return Err("invalid MQTT credentials or credential longer than 4096 bytes");
-        }
+        self.broker.validate()?;
         // Each mapping runs once per matching packet, regardless of filter overlap.
         if self.subscribe.len() > 32
             || self.subscribe.iter().map(|s| s.topics.len()).sum::<usize>() > 64

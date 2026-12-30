@@ -37,7 +37,7 @@ async fn complete_current_suback_required_even_with_early_publishes() {
     use crate::{Component, runtime::Supervisor};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = config("- topics: [a]\n  metric: a\n- topics: [b]\n  metric: b\n  qos: 1");
-    config.mqtt_port = Some(Port(listener.local_addr().unwrap().port()));
+    config.broker.mqtt_port = Some(Port(listener.local_addr().unwrap().port()));
     let source = Component {
         id: "test".into(),
         config,
@@ -96,7 +96,7 @@ async fn cancelling_a_subscribed_source_clears_its_gauge() {
     use crate::{Component, runtime::Supervisor};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = config("- topics: [a]\n  metric: a\n- topics: [b]\n  metric: b\n  qos: 1");
-    config.mqtt_port = Some(Port(listener.local_addr().unwrap().port()));
+    config.broker.mqtt_port = Some(Port(listener.local_addr().unwrap().port()));
     let stats = crate::runtime::metrics::Source::default();
     let mut tasks = Supervisor::default();
     let source = Component {
@@ -229,16 +229,16 @@ fn reject_oversized_configuration_before_routing() {
 #[tokio::test]
 async fn credentials_require_both_nonblank_fields() {
     let mut c = config("- topics: [meter]\n  metric: power");
-    c.mqtt_username = Some("user".into());
+    c.broker.mqtt_username = Some("user".into());
     for password in [None, Some("  ".into()), Some("\u{1c}".into())] {
-        c.mqtt_password = password;
-        let options = c.options().await.unwrap();
+        c.broker.mqtt_password = password;
+        let options = c.broker.options().await.unwrap();
         assert_eq!(options.broker().tcp_address(), Some(("127.0.0.1", 1883)));
         assert!(matches!(options.auth(), rumqttc::ConnectAuth::None));
     }
-    c.mqtt_password = Some("test-only".into());
+    c.broker.mqtt_password = Some("test-only".into());
     assert!(matches!(
-        c.options().await.unwrap().auth(),
+        c.broker.options().await.unwrap().auth(),
         rumqttc::ConnectAuth::UsernamePassword { .. }
     ));
 }
