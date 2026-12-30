@@ -25,8 +25,8 @@ def run(*args):
 
 
 @contextmanager
-def running(*args):
-    with subprocess.Popen(args) as child:
+def running(*args, stdout=None):
+    with subprocess.Popen(args, stdout=stdout) as child:
         try:
             yield child
         finally:
@@ -128,15 +128,38 @@ password_file users
                 if server.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
-        run('mosquitto_pub', '-h', HOST, '-p', str(port), '--cafile', 'trusted.pem',
-            '-u', 'sensor', '-P', 'synthetic', '-t', 'test/power', '-r', '-q', '1', '-m', '427')
-        check(context, 'trusted.pem', f"""type: mqtt
+        client = ['-h', HOST, '-p', str(port), '--cafile', 'trusted.pem', '-u', 'sensor', '-P', 'synthetic']
+        publish = ['mosquitto_pub', *client, '-t', 'test/power', '-r', '-q', '1', '-m']
+        connection = f"""type: mqtt
     mqttHost: {HOST}
     mqttPort: {port}
     mqttTls: true
     mqttUsername: sensor
-    mqttPassword: synthetic
-    subscribe: [{{topics: [test/power], metric: power, retained: accept}}]""")
+    mqttPassword: synthetic"""
+        source = f"""{connection}
+    subscribe: [{{topics: [test/power], metric: power, retained: accept}}]"""
+        run(*publish, '427')
+        check(context, 'trusted.pem', source)
+
+        run(*publish, '4.27050e2')
+        Path('test.yaml').write_text(f"""sources:
+  - id: input
+    {source}
+outputs:
+  - id: publisher
+    {connection}
+    metrics: [{{source: input.power, topic: test/result}}]
+""")
+        # Subscribe to the result first. The retained input proves the observer is ready
+        # before starting the broker, even when the result is not retained.
+        with running('mosquitto_sub', *client, '-t', 'test/result', '-t', 'test/power',
+                     '-v', '-C', '2', '-W', '8', stdout=subprocess.PIPE) as observer:
+            if observer.stdout.readline() != b'test/power 4.27050e2\n':
+                raise AssertionError('missing retained MQTT input')
+            with running(BINARY, 'run', '--config', 'test.yaml'):
+                result, _ = observer.communicate(timeout=9)
+                if observer.returncode != 0 or result != b'test/result 427.050\n':
+                    raise AssertionError('unexpected MQTT decimal publication')
 
 
 def stop(signum, frame):
@@ -161,4 +184,4 @@ if __name__ == '__main__':
         print('HTTPS trusted POST and unknown CA rejection passed')
         if args.mqtt:
             mqtt(context)
-            print('Authenticated MQTT over TLS to HTTPS passed')
+            print('Authenticated MQTT over TLS to HTTPS and MQTT decimal publishing passed')

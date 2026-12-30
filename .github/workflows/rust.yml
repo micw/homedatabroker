@@ -48,6 +48,7 @@ jobs:
           /usr/bin/python3 -B tests/sml.py
           /usr/bin/python3 -B tests/modbus.py
           /usr/bin/python3 -B tests/aggregation.py
+          /usr/bin/python3 -B tests/publish.py
           /usr/bin/python3 tests/tls.py --mqtt
       - name: Build and verify the image on non-publishing branches
         if: steps.branch.outputs.publish != 'true'
