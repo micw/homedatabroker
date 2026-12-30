@@ -252,6 +252,12 @@ fn modbus_checks_address_span_and_fields_without_connecting() {
 fn sums_validate_graph_and_mark_invalid_input_locations() {
     let source = "sources:\n- id: a\n  type: aggregation\n  cron: '*/5 * * * * *'\n  metrics:\n    - {id: total, aggregation: sum, inputMetrics: [b.power], expireInputsAfter: 30s}\n- id: b\n  type: aggregation\n  cron: '14/15 * * * * *'\n  metrics:\n    - {id: power, aggregation: sum, inputMetrics: [raw.power], requireAllInputs: true}";
     validate(source, &[], 0);
+    let too_long = source.replace("- id: a", &format!("- id: {}", "z".repeat(257)));
+    let errors = validate(&too_long, &[], 1);
+    assert!(
+        errors.contains("sources[0].id: aggregation source ID exceeds"),
+        "{errors}"
+    );
     for input in ["a.total", "b.power"] {
         let graph = source.replace("raw.power", input);
         let errors = validate("includes: [graph.yaml]", &[("graph.yaml", &graph)], 1);

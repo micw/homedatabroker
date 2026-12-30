@@ -122,9 +122,58 @@ impl Config for Expiry {
     }
 }
 
+#[test]
+fn spring_duration_spellings_and_overflow() {
+    for (input, secs) in [
+        ("30S", 30),
+        ("+30s", 30),
+        ("30000", 30),
+        ("PT30S", 30),
+        ("1d", 86400),
+        ("P1D", 86400),
+        ("p1dt2h", 93600),
+        ("P1DT2H", 93600),
+        ("26h", 93600),
+    ] {
+        assert_eq!(
+            parse_duration(input),
+            Some(Duration::from_secs(secs)),
+            "{input}"
+        );
+    }
+    for input in [
+        "P",
+        "P1DT",
+        "P1D2H",
+        "P1M",
+        "P1Y",
+        "-1s",
+        "-PT2S",
+        "P18446744073709551615D",
+    ] {
+        assert_eq!(parse_duration(input), None, "{input}");
+    }
+}
+
 fn parse_duration(text: &str) -> Option<Duration> {
-    if text.starts_with('P') {
-        return Duration::try_from(text.parse::<jiff::SignedDuration>().ok()?).ok();
+    let text = text.strip_prefix('+').unwrap_or(text).to_ascii_lowercase();
+    if let Some(iso) = text.strip_prefix('p') {
+        // java.time.Duration treats a day as 86400 seconds, not a calendar
+        // interval. Jiff's SignedDuration accepts only the time component.
+        let (days, time) = if let Some((days, rest)) = iso.split_once('d') {
+            let days = days.parse::<u64>().ok()?.checked_mul(86_400)?;
+            if rest.is_empty() {
+                return Some(Duration::from_secs(days));
+            }
+            (days, rest)
+        } else {
+            (0, iso)
+        };
+        let time = time.strip_prefix('t')?;
+        let span = format!("PT{}", time.to_ascii_uppercase())
+            .parse::<jiff::SignedDuration>()
+            .ok()?;
+        return Duration::from_secs(days).checked_add(Duration::try_from(span).ok()?);
     }
     let split = text
         .find(|ch: char| !ch.is_ascii_digit())

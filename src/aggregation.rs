@@ -95,10 +95,13 @@ impl Program {
             schedules.push(a.schedule);
             for sum in &a.metrics {
                 count += sum.inputs.len();
-                if definitions.len() >= 256 || count > 4096 || component.id.len() > 256 {
+                if definitions.len() >= 256 {
+                    return Err(error(sum, "expected at most 256 aggregation results"));
+                }
+                if count > 4096 {
                     return Err(error(
                         sum,
-                        "aggregation exceeds source ID, result count or input budget",
+                        "expected at most 4096 aggregation input references",
                     ));
                 }
                 let key = MetricKey {

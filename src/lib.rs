@@ -250,6 +250,9 @@ impl Loader {
         }
         match (section, kind.as_deref()) {
             ("sources", Some("aggregation")) => {
+                if id.as_ref().is_some_and(|s| s.len() > 256) {
+                    id_at.error(errors, "aggregation source ID exceeds 256 bytes");
+                }
                 if let (Some(id), Some(config)) =
                     (id, aggregation::Aggregation::decode_fields(fields, errors))
                 {

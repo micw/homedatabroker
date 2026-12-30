@@ -81,29 +81,40 @@ class Aggregation(unittest.TestCase):
         for topic in ['solar/+', 'solar/tagged/+']:
             loop.until(lambda: f'{topic} (QoS 2)' in loop.log.read_text(), topic)
 
-        def wait_for(value):
+        def metrics():
+            client = HTTPConnection(solar.HOST, loop.health, timeout=2)
+            try:
+                client.request('GET', '/metrics')
+                return client.getresponse().read().decode().splitlines()
+            finally:
+                client.close()
+
+        def received(count):
+            series = f'hdb_source_measurements_total{{source="2"}} {count}'
+            loop.until(lambda: series in metrics(), series)
+
+        def wait_for(value, start):
             marker = f' downstream.lenient = {value} W\n'
-            before = loop.app_log.read_text().count(marker)
-            loop.until(lambda: loop.app_log.read_text().count(marker) > before, marker)
+            loop.until(lambda: marker in loop.app_log.read_text()[start:], marker)
+            return loop.app_log.read_text().index(marker, start) + len(marker)
 
         # No physical observation has a console route. A labeled right must
         # neither complete the pair nor replace an unlabeled observation.
         loop.publish('left', '9007199254740993.10')
         loop.publish('tagged/right', '77')
-        wait_for('0')
+        received(2)
+        cursor = wait_for('0', len(loop.app_log.read_text()))
+        loop.publish('left', '9007199254740993.10')
         loop.publish('right', '0.02')
         loop.publish('tagged/right', '88')
-        wait_for('9007199254740993.12')
-        wait_for('0')
+        received(5)
+        cursor = wait_for('9007199254740993.12', cursor)
+        cursor = wait_for('0', cursor)
         loop.publish('right', '0.03')
         loop.publish('left', '9007199254740993.10')
-        wait_for('9007199254740993.13')
-        client = HTTPConnection(solar.HOST, loop.health, timeout=2)
-        try:
-            client.request('GET', '/metrics')
-            lines = client.getresponse().read().decode().splitlines()
-        finally:
-            client.close()
+        received(7)
+        wait_for('9007199254740993.13', cursor)
+        lines = metrics()
         for source in (0, 1):
             prefix = f'hdb_aggregation_unavailable_total{{source="{source}",reason='
             self.assertIn(prefix + '"overflow"} 0', lines)
