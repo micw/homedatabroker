@@ -1,24 +1,27 @@
-name: Rust branch build
+name: Rust build and release
 
 on:
+  pull_request:
+    branches: [master]
   push:
-    branches: ['rust/**']
+    branches: [master, 'rust/**']
+    tags: ['v2.*']
 
 permissions:
   contents: read
 
 jobs:
   check:
-    if: github.event.deleted == false
+    if: github.event_name == 'pull_request' || (!github.event.deleted && github.ref_type == 'branch')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       publish: ${{ steps.branch.outputs.publish }}
     steps:
-      - name: Match the integration branch case-sensitively
+      - name: Match master pushes case-sensitively
         id: branch
         run: |
-          if [[ "$GITHUB_REF" == refs/heads/rust/implementation ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/master ]]; then
             echo 'publish=true' >> "$GITHUB_OUTPUT"
           else
             echo 'publish=false' >> "$GITHUB_OUTPUT"
@@ -73,14 +76,26 @@ jobs:
           persist-credentials: false
       - name: Build and verify the integration image
         run: .github/build-rust-image
-      - name: Publish only the rust tag
+      - name: Publish the verified master image
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Re-running an old workflow must not roll the moving tag back.
-          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/rust/implementation" --jq .object.sha)
-          [[ "$head" == "$GITHUB_SHA" ]] || exit 0
-          image="ghcr.io/${GITHUB_REPOSITORY,,}:rust"
-          docker tag homedatabroker:rust "$image"
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
+        run: bash .github/publish-rust-image
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created && !github.event.deleted
+    concurrency:
+      group: rust-image-publish
+      queue: max
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Promote the matching master image without rebuilding
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/publish-rust-image

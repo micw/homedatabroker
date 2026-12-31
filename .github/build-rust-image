@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-docker build -t homedatabroker:rust .
+docker build --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -t homedatabroker:rust .
+docker run --rm --network none --read-only homedatabroker:rust --version
 docker run --rm --network none --read-only \
   --mount "type=bind,src=$PWD/tests/fixtures/solar.yaml,dst=/app/config.yaml,readonly" \
   homedatabroker:rust validate --config /app/config.yaml

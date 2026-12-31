@@ -37,9 +37,15 @@ target/release/homedatabroker run --config config.example.yaml
 
 See [more examples](Examples.md). For development, install rustfmt and Clippy and run `./check`.
 
-## Rust branch images
+## Container images
 
-Pushes to `rust/**` run the Rust checks, chart and loopback tests, and a Docker build with an offline smoke test. Only `rust/implementation` publishes to `ghcr.io/micw/homedatabroker:rust`. This is a moving branch tag; no SHA tags, `latest` or automatic deployment. Record the previous image digest before replacing a running release. A new image alone does not roll out an existing pod.
+```sh
+docker run --rm ghcr.io/micw/homedatabroker:2.0.0 --version
+```
+
+The Linux amd64 release is available as `2.0.0`, `2.0` and `latest`. **`latest` now selects Rust, not Java.** The historical `master` image tag is not updated by the Rust pipeline. For Java sources, see [legacy/java](https://github.com/micw/homedatabroker/tree/legacy/java). Pin a specific version or digest for production and retain the previous digest for rollback.
+
+Pull requests to `master` and pushes to `rust/**` run checks without publishing. A successful `master` build publishes `sha-<full commit>` and the moving `rust` tag. To release, wait for that publication, then tag the same `master` commit with the package version prefixed by `v` (for example `v2.0` for `2.0.0`). Release tags promote the verified image without rebuilding. Publishing an image does not deploy it.
 
 ## MQTT → VictoriaMetrics
 

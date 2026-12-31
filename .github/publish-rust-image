@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Only master builds new images. A release must promote an existing, tested
+# commit, so wait for the master run before pushing the version tag.
+[[ $GITHUB_EVENT_NAME == push && $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+[[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+image="ghcr.io/${GITHUB_REPOSITORY,,}"
+source_tag="$image:sha-$GITHUB_SHA"
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+[[ $version =~ ^2\.[0-9]+\.[0-9]+$ ]]
+minor=${version%.*}
+
+check_head() {
+  local head
+  head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
+  [[ $head == "$GITHUB_SHA" ]] || { echo 'Not the current master commit' >&2; exit 1; }
+  if [[ $GITHUB_REF == refs/tags/* ]]; then
+    local tagged
+    tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq .sha)
+    [[ $tagged == "$GITHUB_SHA" ]] || { echo 'Release tag moved' >&2; exit 1; }
+  fi
+}
+
+case "$GITHUB_REF" in
+  refs/heads/master) targets=(rust) ;;
+  refs/tags/v"$version"|refs/tags/v"${version%.0}") targets=("$version" "$minor" latest) ;;
+  *) echo 'Ref does not match package version' >&2; exit 1 ;;
+esac
+check_head
+printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+# Fail closed on registry errors. A rerun may reuse a previous publication,
+# but must not overwrite an exact version or SHA with a fresh build.
+lookup() {
+  local result
+  if result=$(docker buildx imagetools inspect "$1" 2>&1); then
+    awk '/^Digest:/ { print $2; exit }' <<< "$result"
+  elif [[ $result == *'manifest unknown'* || $result == *": not found" ]]; then
+    echo absent
+  else
+    echo "Cannot inspect $1" >&2
+    return 1
+  fi
+}
+
+digest=$(lookup "$source_tag")
+if [[ $digest == absent && $GITHUB_REF == refs/heads/master ]]; then
+  check_head
+  docker tag homedatabroker:rust "$source_tag"
+  docker push "$source_tag"
+  digest=$(lookup "$source_tag")
+fi
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+if [[ $GITHUB_REF == refs/tags/* ]]; then
+  existing=$(lookup "$image:$version")
+  [[ $existing == absent || $existing == "$digest" ]]
+fi
+docker pull "$image@$digest"
+[[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest") == "$GITHUB_SHA" ]]
+[[ $(docker run --rm --network none --read-only "$image@$digest" --version) == "homedatabroker $version" ]]
+for tag in "${targets[@]}"; do
+  check_head
+  docker buildx imagetools create --prefer-index=false --tag "$image:$tag" "$image@$digest"
+  [[ $(lookup "$image:$tag") == "$digest" ]]
+  echo "Published $image:$tag at $digest"
+done
