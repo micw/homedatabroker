@@ -265,11 +265,11 @@ def weather(directory, broker, vm):
                     sample('wind_speed', 16.09344, time='instant'),
                     sample('wind_speed', 19.312128, time='gust'),
                     sample('wind_speed', 22.530816, time='day'),
-                    sample('rain_rate', 1), sample('solar_radiation', 432),
+                    sample('rain_rate', 25.4, unit='mm/h'), sample('solar_radiation', 432),
                     sample('uv_index', 2), sample('battery_state', 0, loc='out'),
                 ])
                 for level, period in enumerate(['event', 'hour', 'day', 'week', 'month', 'year', 'total'], 1):
-                    expected.append(sample('rain', level, time=period))
+                    expected.append(sample('rain', level * 254 / 10, time=period, unit='mm'))
             if len(expected) != count or any(item not in data for item in expected):
                 raise AssertionError([item for item in expected if item not in data])
             print('Ecowitt series verified:', sensor, count)

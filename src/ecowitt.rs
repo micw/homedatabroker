@@ -14,7 +14,26 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnitSystem {
+    Metric,
+    Imperial,
+}
+impl Config for UnitSystem {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        match c.scalar(errors)? {
+            "metric" => Some(Self::Metric),
+            "imperial" => Some(Self::Imperial),
+            _ => {
+                c.error(errors, "expected metric or imperial");
+                None
+            }
+        }
+    }
+}
+
 pub struct Ecowitt {
+    units: UnitSystem,
     pub(crate) listen: SocketAddr,
     pub(crate) path: String,
     stations: Vec<Station>,
@@ -69,6 +88,7 @@ impl Record for Ecowitt {
                     None
                 })
             });
+        let units = f.read_or("unitSystem", errors, || UnitSystem::Metric);
         let single_at = f.location("passkey");
         let at = f.location("stations");
         let single = f.read::<Option<Passkey>>("passkey", errors);
@@ -139,6 +159,7 @@ impl Record for Ecowitt {
             message: "output mapping loses Ecowitt station identity",
         };
         Some(Self {
+            units: units?,
             listen: listen?,
             path: path?,
             stations,
@@ -202,12 +223,27 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
                             ..eco.site.clone()
                         });
                     }
+                    let unit = eco.units.unit(r.metric_name()).ok_or_else(|| Diagnostic {
+                        message: "unknown Ecowitt measurement; use normalized names without wire suffixes",
+                        ..eco.site.clone()
+                    })?;
                     let name = r.name.as_deref().unwrap_or_else(|| r.metric_name());
                     for station in &eco.stations {
                         if (!r.inherit_labels && !station.labels.is_empty())
                             || station.labels.keys().any(|k| r.labels.contains_key(k))
                         {
                             return Err(eco.site.clone());
+                        }
+                        if station
+                            .labels
+                            .get("unit")
+                            .or_else(|| r.labels.get("unit"))
+                            .is_some_and(|label| label != unit)
+                        {
+                            return Err(Diagnostic {
+                                message: "Ecowitt unit label conflicts with unitSystem",
+                                ..eco.site.clone()
+                            });
                         }
                         // Match the HTTP encoder: blank labels are not on the wire.
                         let labels: BTreeMap<_, _> = station
@@ -264,7 +300,7 @@ impl Ecowitt {
             }
         }
         let station = selected.ok_or(StatusCode::FORBIDDEN)?;
-        let values = weather::decode(&fields);
+        let values = weather::decode(&fields, self.units);
         if values.is_empty() {
             return Err(StatusCode::BAD_REQUEST);
         }

@@ -166,6 +166,7 @@ Use a build containing the `ecowitt` source; the published v2.0 image predates i
 sources:
   - id: weather
     type: ecowitt
+    unitSystem: metric
     listen: 127.0.0.1:8081
     path: /data/report/
     stations:
@@ -188,16 +189,20 @@ Send `application/x-www-form-urlencoded` with an exact `PASSKEY` field and imper
 
 See the [single-station metric example](tests/fixtures/ecowitt.yaml) and [multi-station legacy example](tests/fixtures/ecowitt-multi.yaml). Use separate deployments and their respective historical labels when migrating. For Kubernetes, bind to `0.0.0.0:8081` and set `pushPorts: [8081]` in the [chart values](helm/homedatabroker/values.yaml). This creates an internal Service, not an Ingress. Switch the existing ingress only after comparing isolated outputs. Remove any superseded MQTT route for the same series before enabling the new writer.
 
-| Input | Output |
-| --- | --- |
-| `tempf`, `tempinf`, `humidity`, `humidityin` | `temp`, `tempin` in °C; humidity in % |
-| `baromrelin`, `baromabsin` | `baromrel`, `baromabs` in hPa |
-| `windspeedmph`, `windgustmph`, `maxdailygustmph` (also `maxdailygust`), `winddir` | `windspeed`, `windgust`, `maxdailygust` in km/h; direction in degrees |
-| `rainratein`, `{event,hourly,daily,weekly,monthly,yearly,total}rainin` | Drop the final `in` for mm/h or mm. The original names retain inches for legacy histories. Never mix the two on one series. |
-| `solarradiation`, `uv`, `wh65batt` | W/m², UV index, numeric battery flag |
-| Outdoor temperature and humidity | `dewpoint` (humidity ≥ 1%); with wind speed also `feelslike`, both °C |
+`unitSystem` selects the **output** units for every station on this source. Use `metric` (default) or `imperial`. It does not change the station's imperial upload format. Two paths on the same listener can use different systems. Metric names are identical in both modes. A static OpenMetrics `unit` label is optional, but if present it must match the selected unit; it does not convert values.
 
-Temperatures round to 12 decimal places. Derived indices use floating-point weather formulas. See [field limits and conversions](src/ecowitt/weather.rs) and [ADR 0017](docs/adr/0017-ecowitt.md).
+| Measurements | `metric` | `imperial` |
+| --- | --- | --- |
+| `temp`, `tempin`, `feelslike`, `dewpoint` | °C | °F |
+| `baromrel`, `baromabs` | hPa | inHg |
+| `windspeed`, `windgust`, `maxdailygust` | km/h | mph |
+| `rainrate` | mm/h | in/h |
+| `eventrain`, `hourlyrain`, `dailyrain`, `weeklyrain`, `monthlyrain`, `yearlyrain`, `totalrain` | mm | in |
+| `humidity`, `humidityin`, `winddir`, `solarradiation`, `uv`, `wh65batt` | %, %, °, W/m², 1, 1 | unchanged |
+
+For example, `dailyrainin=1` becomes `dailyrain` with value `25.4` or `1`, never both. **Migration:** the older direct importer used inches for rain alongside otherwise metric weather data. Both examples select `metric`. The multi-station example adds `unit="mm"` or `unit="mm/h"` to distinguish new rain series from old unlabeled inches. Update dashboard selectors accordingly. For historical comparisons multiply only the old inch values by 25.4. No automatic history rewrite.
+
+Dew point requires outdoor temperature and humidity ≥ 1%; feels-like temperature requires outdoor temperature, humidity and wind speed. Converted and derived temperatures round to 12 decimal places. Derived indices use floating-point weather formulas. See [field limits and conversions](src/ecowitt/weather.rs) and [ADR 0017](docs/adr/0017-ecowitt.md).
 
 ## Modbus TCP and UDP input
 

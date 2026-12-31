@@ -1,12 +1,63 @@
 //! Ecowitt custom uploads (imperial). Metric factors and weather formulas follow
-//! ecowitt2mqtt c1a78a90 / meteocalc 1.1.0. Only rain also has legacy inch routes.
+//! ecowitt2mqtt c1a78a90 / meteocalc 1.1.0.
+use super::UnitSystem;
 use crate::measurement::Value;
 use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use std::collections::BTreeMap;
 
 type Reading = (&'static str, Value, &'static str);
 
-pub(super) fn decode(fields: &BTreeMap<String, String>) -> Vec<Reading> {
+impl UnitSystem {
+    pub(super) fn unit(self, name: &str) -> Option<&'static str> {
+        let metric = self == Self::Metric;
+        Some(match name {
+            "temp" | "tempin" | "feelslike" | "dewpoint" => {
+                if metric {
+                    "°C"
+                } else {
+                    "°F"
+                }
+            }
+            "baromabs" | "baromrel" => {
+                if metric {
+                    "hPa"
+                } else {
+                    "inHg"
+                }
+            }
+            "windspeed" | "windgust" | "maxdailygust" => {
+                if metric {
+                    "km/h"
+                } else {
+                    "mph"
+                }
+            }
+            "rainrate" => {
+                if metric {
+                    "mm/h"
+                } else {
+                    "in/h"
+                }
+            }
+            "eventrain" | "hourlyrain" | "dailyrain" | "weeklyrain" | "monthlyrain"
+            | "yearlyrain" | "totalrain" => {
+                if metric {
+                    "mm"
+                } else {
+                    "in"
+                }
+            }
+            "humidity" | "humidityin" => "%",
+            "winddir" => "°",
+            "solarradiation" => "W/m²",
+            "uv" | "wh65batt" => "1",
+            _ => return None,
+        })
+    }
+}
+
+pub(super) fn decode(fields: &BTreeMap<String, String>, units: UnitSystem) -> Vec<Reading> {
+    let metric = units == UnitSystem::Metric;
     // Plain station decimals only. Bound the coefficient and scale before any
     // arithmetic, and use Value's grammar (BigDecimal also accepts separators).
     let read = |key: &str, min: i32, max: i32| {
@@ -19,41 +70,50 @@ pub(super) fn decode(fields: &BTreeMap<String, String>) -> Vec<Reading> {
         (number >= min && number <= max).then_some(number)
     };
     let mut readings = Vec::new();
-    let mut push = |name, number: BigDecimal, unit| {
-        if let Ok(value) = number.to_plain_string().parse() {
+    let mut push = |name, number: BigDecimal| {
+        if let Some(unit) = units.unit(name)
+            && let Ok(value) = number.to_plain_string().parse()
+        {
             readings.push((name, value, unit));
         }
     };
+    let temperature = |f: &BigDecimal| if metric { celsius(f) } else { f.clone() };
 
     let temp = read("tempf", -148, 176);
     let humidity = read("humidity", 0, 100);
     let speed = read("windspeedmph", 0, 300);
     if let Some(f) = &temp {
-        push("temp", celsius(f), "°C");
+        push("temp", temperature(f));
     }
     if let Some(f) = read("tempinf", -148, 176) {
-        push("tempin", celsius(&f), "°C");
+        push("tempin", temperature(&f));
     }
     if let Some(h) = &humidity {
-        push("humidity", h.clone(), "%");
+        push("humidity", h.clone());
     }
-    for (name, max, unit) in [
-        ("humidityin", 100, "%"),
-        ("winddir", 360, "°"),
-        ("solarradiation", 3000, "W/m²"),
-        ("uv", 50, "1"),
+    for (name, max) in [
+        ("humidityin", 100),
+        ("winddir", 360),
+        ("solarradiation", 3000),
+        ("uv", 50),
     ] {
         if let Some(n) = read(name, 0, max) {
-            push(name, n, unit);
+            push(name, n);
         }
     }
     if let Some(n) = read("wh65batt", 0, 1).filter(|n| n.is_integer()) {
-        push("wh65batt", n, "1");
+        push("wh65batt", n);
     }
     for (key, name) in [("baromrelin", "baromrel"), ("baromabsin", "baromabs")] {
         if let Some(inhg) = read(key, 5, 40) {
-            let hpa = inhg * BigDecimal::new(3_386_388_640_341_i64.into(), 11);
-            push(name, hpa.normalized(), "hPa");
+            push(
+                name,
+                if metric {
+                    (inhg * BigDecimal::new(3_386_388_640_341_i64.into(), 11)).normalized()
+                } else {
+                    inhg
+                },
+            );
         }
     }
     let daily = read("maxdailygustmph", 0, 300).or_else(|| read("maxdailygust", 0, 300));
@@ -63,8 +123,14 @@ pub(super) fn decode(fields: &BTreeMap<String, String>) -> Vec<Reading> {
         ("maxdailygust", daily),
     ] {
         if let Some(mph) = mph {
-            let kmh = mph * BigDecimal::new(1_609_344.into(), 6);
-            push(name, kmh.normalized(), "km/h");
+            push(
+                name,
+                if metric {
+                    (mph * BigDecimal::new(1_609_344.into(), 6)).normalized()
+                } else {
+                    mph
+                },
+            );
         }
     }
     for (key, name) in [
@@ -79,9 +145,14 @@ pub(super) fn decode(fields: &BTreeMap<String, String>) -> Vec<Reading> {
     ] {
         let rate = key == "rainratein";
         if let Some(inches) = read(key, 0, if rate { 100 } else { 100_000 }) {
-            let mm = &inches * BigDecimal::new(254.into(), 1);
-            push(name, mm.normalized(), if rate { "mm/h" } else { "mm" });
-            push(key, inches, if rate { "in/h" } else { "in" });
+            push(
+                name,
+                if metric {
+                    (inches * BigDecimal::new(254.into(), 1)).normalized()
+                } else {
+                    inches
+                },
+            );
         }
     }
 
@@ -91,14 +162,18 @@ pub(super) fn decode(fields: &BTreeMap<String, String>) -> Vec<Reading> {
         && let (Some(t), Some(rh)) = (f.to_f64(), h.to_f64())
     {
         if rh >= 1.0 {
-            derived(&mut readings, "dewpoint", dew_point((t - 32.0) / 1.8, rh));
+            let dew = dew_point((t - 32.0) / 1.8, rh);
+            let value = if metric { dew } else { dew * 1.8 + 32.0 };
+            if let Some(n) = derived(value) {
+                push("dewpoint", n);
+            }
         }
         if let Some(mph) = speed.and_then(|v| v.to_f64()) {
-            derived(
-                &mut readings,
-                "feelslike",
-                (feels_like(t, rh, mph) - 32.0) / 1.8,
-            );
+            let feels = feels_like(t, rh, mph);
+            let value = if metric { (feels - 32.0) / 1.8 } else { feels };
+            if let Some(n) = derived(value) {
+                push("feelslike", n);
+            }
         }
     }
     readings
@@ -112,11 +187,11 @@ fn celsius(f: &BigDecimal) -> BigDecimal {
         .normalized()
 }
 
-fn derived(readings: &mut Vec<Reading>, name: &'static str, c: f64) {
-    let text = format!("{c:.12}");
-    if let Ok(value) = text.trim_end_matches('0').trim_end_matches('.').parse() {
-        readings.push((name, value, "°C"));
-    }
+fn derived(value: f64) -> Option<BigDecimal> {
+    format!("{value:.12}")
+        .parse::<BigDecimal>()
+        .ok()
+        .map(|n| n.normalized())
 }
 
 fn dew_point(c: f64, rh: f64) -> f64 {
@@ -156,12 +231,16 @@ mod tests {
     use super::*;
 
     fn samples(input: &[(&str, &str)]) -> BTreeMap<&'static str, String> {
+        in_units(input, UnitSystem::Metric)
+    }
+
+    fn in_units(input: &[(&str, &str)], units: UnitSystem) -> BTreeMap<&'static str, String> {
         let fields = input
             .iter()
             .map(|&(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
         let mut result = BTreeMap::new();
-        for (name, value, unit) in decode(&fields) {
+        for (name, value, unit) in decode(&fields, units) {
             assert!(result.insert(name, format!("{value} {unit}")).is_none());
         }
         result
@@ -201,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rain_preserves_inches_alongside_metric() {
+    fn rain_has_one_stable_name_in_both_systems() {
         for name in [
             "rainrate",
             "eventrain",
@@ -215,10 +294,38 @@ mod tests {
             let key = format!("{name}in");
             let out = samples(&[(&key, "0.010")]);
             let suffix = if name == "rainrate" { "/h" } else { "" };
-            assert_eq!(out.len(), 2);
+            let imperial = in_units(&[(&key, "0.010")], UnitSystem::Imperial);
+            assert_eq!(out.len(), 1);
+            assert_eq!(imperial.len(), 1);
             assert_eq!(out[name], format!("0.254 mm{suffix}"));
-            assert_eq!(out[key.as_str()], format!("0.010 in{suffix}"));
+            assert_eq!(imperial[name], format!("0.010 in{suffix}"));
         }
+    }
+
+    #[test]
+    fn imperial_output_preserves_input_scale_and_converts_derived_values() {
+        let input = [
+            ("tempf", "68.00"),
+            ("tempinf", "50"),
+            ("humidity", "100"),
+            ("baromrelin", "29.92"),
+            ("windspeedmph", "5"),
+            ("windgustmph", "12"),
+            ("maxdailygust", "20"),
+            ("solarradiation", "400"),
+        ];
+        let out = in_units(&input, UnitSystem::Imperial);
+        assert!(out.keys().eq(samples(&input).keys()));
+        assert_eq!(out["temp"], "68.00 °F");
+        assert_eq!(out["tempin"], "50 °F");
+        assert_eq!(out["feelslike"], "68 °F");
+        assert_eq!(out["dewpoint"], "68 °F");
+        assert_eq!(out["baromrel"], "29.92 inHg");
+        assert_eq!(out["humidity"], "100 %");
+        assert_eq!(out["windspeed"], "5 mph");
+        assert_eq!(out["windgust"], "12 mph");
+        assert_eq!(out["maxdailygust"], "20 mph");
+        assert_eq!(out["solarradiation"], "400 W/m²");
     }
 
     #[test]

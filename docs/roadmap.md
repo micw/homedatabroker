@@ -14,8 +14,7 @@
 12. [Latest-only MQTT publishing](adr/0014-mqtt-output.md) with one fresh pending value per topic and a separate QoS 0 session.
 13. [MQTT value mapping](adr/0015-mqtt-value-map.md) for RAW and JSON states with numeric fallback.
 14. [Linux serial SML](adr/0016-serial-sml.md) and the v2.0 migration guide.
-
-15. [Ecowitt HTTP input](adr/0017-ecowitt.md) with shared listeners, multiple stations per endpoint and metric conversion.
+15. [Ecowitt HTTP input](adr/0017-ecowitt.md) with shared listeners, multiple stations per endpoint and selectable metric or imperial output.
 
 ## Potential ports after v2.0
 

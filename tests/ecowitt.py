@@ -122,7 +122,7 @@ class Ecowitt(unittest.TestCase):
                 self.yaml.write_text(self.config.replace(field, replacement))
                 self.check_exit('validate', 1)
 
-    def test_single_labeled_stations_and_legacy_rain(self):
+    def test_single_labeled_stations_and_rain_labels(self):
         single = self.config.replace('      - passkey: keyB\n        labels: {sensor: west}\n', '')
         single = single.replace('    passkey: keyF', '    stations: [{passkey: keyF, labels: {sensor: west}}]')
         self.yaml.write_text(single)
@@ -130,21 +130,47 @@ class Ecowitt(unittest.TestCase):
         for field in ['inheritLabels: false', 'labels: {sensor: overwritten}']:
             self.yaml.write_text(single.replace('source: field.temp', 'source: field.temp\n        ' + field))
             self.check_exit('validate', 1)
-        for labels in ['', 'labels: {unit: ""}', 'labels: {unit: in}']:
-            rain = f'- source: roof.dailyrain\n      - source: roof.dailyrainin\n        name: dailyrain\n        {labels}'
+        for labels in ['', 'labels: {unit: ""}', 'labels: {period: event}']:
+            rain = f'- source: roof.dailyrain\n      - source: roof.eventrain\n        name: dailyrain\n        {labels}'
             self.yaml.write_text(self.config.replace('- source: roof.temp', rain))
-            self.check_exit('validate', 0 if labels.endswith('in}') else 1)
+            self.check_exit('validate', 0 if labels.endswith('event}') else 1)
 
-    def test_two_outputs_same_destination_cannot_mix_rain_units(self):
+    def test_two_outputs_same_destination_cannot_mix_rain_periods(self):
         config = self.config.replace('source: roof.temp', 'source: roof.dailyrain')
         for path, code in [('import', 1), ('other', 0)]:
             self.yaml.write_text(config + f'''  - id: alternate
     type: openmetrics
     url: http://{HOST}:{self.sink.server_port}/{path}
     metrics:
-      - {{source: roof.dailyrainin, name: dailyrain}}
+      - {{source: roof.eventrain, name: dailyrain}}
 ''')
             self.check_exit('validate', code)
+
+    def test_unit_validation(self):
+        for original, replacement in [
+                ('passkey: keyS', 'passkey: keyS\n    unitSystem: unknownSecret'),
+                ('source: roof.temp', 'source: roof.dailyrainin'),
+                ('source: roof.temp', 'source: roof.dailyrain\n        labels: {unit: in}'),
+                ('source: roof.temp', 'source: roof.rainrate\n        labels: {unit: mm}')]:
+            self.yaml.write_text(self.config.replace(original, replacement))
+            self.check_exit('validate', 1)
+
+    def test_different_units_on_shared_listener(self):
+        self.config = self.config.replace('    path: /roof', '    path: /roof\n    unitSystem: imperial')
+        self.config = self.config.replace('      - source: roof.humidity',
+            '      - source: roof.rainrate\n        labels: {unit: in/h}\n'
+            '      - source: garden.rainrate\n        labels: {unit: mm/h}')
+        self.start()
+        for path, key in [(REPORT, 'keyS'), ('/roof', 'keyA'), ('/roof', 'keyB')]:
+            self.request(self.push, path, 204, f'PASSKEY={key}&tempf=68&rainratein=0.1')
+        self.app.terminate()
+        self.assertEqual(self.app.wait(timeout=5), 0)
+        self.assertCountEqual([(line.split()[0], Decimal(line.split()[1])) for line in self.sink.lines], [
+            ('garden_temp', 20), ('rainrate{unit="mm/h"}', Decimal('2.54')),
+            ('temp{sensor="east"}', 68), ('temp{sensor="west"}', 68),
+            ('rainrate{sensor="east",unit="in/h"}', Decimal('0.1')),
+            ('rainrate{sensor="west",unit="in/h"}', Decimal('0.1')),
+        ])
 
     def test_station_identity_survives_projection(self):
         for change in ['inheritLabels: false', 'labels: {sensor: combined}']:

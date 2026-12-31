@@ -16,7 +16,7 @@ Validate a configuration before running it. Validation does not connect to a dev
 | [Modbus](tests/fixtures/modbus.yaml) | Scheduled FC04 reads over IP. |
 | [Scheduled sums](tests/fixtures/aggregation.yaml) | Chained calculations with per-consumer expiry. |
 | [Ecowitt](tests/fixtures/ecowitt.yaml) | Single station, 11 metric weather series (after v2.0). |
-| [Ecowitt multi-station](tests/fixtures/ecowitt-multi.yaml) | Two stations on the same path, legacy inch rain series (after v2.0). |
+| [Ecowitt multi-station](tests/fixtures/ecowitt-multi.yaml) | Two stations on the same path, metric rain separated from legacy inches (after v2.0). |
 
 ## SML via MQTT instead of a serial port
 

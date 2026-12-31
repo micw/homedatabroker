@@ -3,6 +3,7 @@
 sources:
   - id: weather
     type: ecowitt
+    unitSystem: metric
     listen: 127.0.0.1:8081
     passkey: synthetic-station
 outputs:

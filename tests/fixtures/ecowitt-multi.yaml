@@ -1,7 +1,8 @@
-# Synthetic ecowitt2openmetrics-style installation. Keep old rain series in inches.
+# Synthetic ecowitt2openmetrics-style installation. New rain labels separate mm from historical inches.
 sources:
   - id: weather
     type: ecowitt
+    unitSystem: metric
     listen: 127.0.0.1:8081
     path: /data/report/
     stations:
@@ -23,14 +24,14 @@ outputs:
       - {source: weather.windspeed, name: wind_speed, labels: {time: instant}}
       - {source: weather.windgust, name: wind_speed, labels: {time: gust}}
       - {source: weather.maxdailygust, name: wind_speed, labels: {time: day}}
-      - {source: weather.rainratein, name: rain_rate}
-      - {source: weather.eventrainin, name: rain, labels: {time: event}}
-      - {source: weather.hourlyrainin, name: rain, labels: {time: hour}}
-      - {source: weather.dailyrainin, name: rain, labels: {time: day}}
-      - {source: weather.weeklyrainin, name: rain, labels: {time: week}}
-      - {source: weather.monthlyrainin, name: rain, labels: {time: month}}
-      - {source: weather.yearlyrainin, name: rain, labels: {time: year}}
-      - {source: weather.totalrainin, name: rain, labels: {time: total}}
+      - {source: weather.rainrate, name: rain_rate, labels: {unit: mm/h}}
+      - {source: weather.eventrain, name: rain, labels: {unit: mm, time: event}}
+      - {source: weather.hourlyrain, name: rain, labels: {unit: mm, time: hour}}
+      - {source: weather.dailyrain, name: rain, labels: {unit: mm, time: day}}
+      - {source: weather.weeklyrain, name: rain, labels: {unit: mm, time: week}}
+      - {source: weather.monthlyrain, name: rain, labels: {unit: mm, time: month}}
+      - {source: weather.yearlyrain, name: rain, labels: {unit: mm, time: year}}
+      - {source: weather.totalrain, name: rain, labels: {unit: mm, time: total}}
       - {source: weather.solarradiation, name: solar_radiation}
       - {source: weather.uv, name: uv_index}
       - {source: weather.wh65batt, name: battery_state, labels: {loc: out}}
