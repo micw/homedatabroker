@@ -69,6 +69,7 @@ impl Record for Ecowitt {
                     None
                 })
             });
+        let single_at = f.location("passkey");
         let at = f.location("stations");
         let single = f.read::<Option<Passkey>>("passkey", errors);
         let list = f.take("stations");
@@ -125,6 +126,11 @@ impl Record for Ecowitt {
                 return None;
             }
         };
+        let at = if stations[0].labels.is_empty() {
+            single_at
+        } else {
+            at
+        };
         let site = Diagnostic {
             file: at.file.into(),
             line: at.node.line,
@@ -163,6 +169,10 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
         }
         Ok(())
     };
+    // A second output ID is not a second database. Treat the same normalized
+    // URL as one namespace even if the configured credentials differ.
+    let mut destinations = BTreeMap::new();
+    let mut rules = 0;
     for out in &plan.outputs {
         match &out.config {
             Output::Mqtt(m) => {
@@ -178,12 +188,15 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
                 }
             }
             Output::OpenMetrics(http) => {
-                let mut seen = HashSet::new();
+                let seen = destinations
+                    .entry(http.destination())
+                    .or_insert_with(HashSet::new);
                 for r in &http.metrics {
                     let Some(eco) = stations.get(r.source_id()) else {
                         continue;
                     };
-                    if http.metrics.len() > 512 || r.labels.len() > 16 {
+                    rules += 1;
+                    if rules > 512 || r.labels.len() > 16 {
                         return Err(Diagnostic {
                             message: "Ecowitt output exceeds rule or label limit",
                             ..eco.site.clone()

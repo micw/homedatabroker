@@ -24,6 +24,11 @@ use retry::{Failure, Outcome};
 const CHECK_IN: Duration = Duration::from_secs(5);
 
 impl OpenMetrics {
+    /// Multiple output IDs may address the same import destination.
+    pub(crate) fn destination(&self) -> &str {
+        self.url.as_str()
+    }
+
     pub fn prepare(self) -> Result<Output, &'static str> {
         self.validate()?;
         let client = Client::builder()

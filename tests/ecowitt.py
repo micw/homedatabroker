@@ -135,6 +135,17 @@ class Ecowitt(unittest.TestCase):
             self.yaml.write_text(self.config.replace('- source: roof.temp', rain))
             self.check_exit('validate', 0 if labels.endswith('in}') else 1)
 
+    def test_two_outputs_same_destination_cannot_mix_rain_units(self):
+        config = self.config.replace('source: roof.temp', 'source: roof.dailyrain')
+        for path, code in [('import', 1), ('other', 0)]:
+            self.yaml.write_text(config + f'''  - id: alternate
+    type: openmetrics
+    url: http://{HOST}:{self.sink.server_port}/{path}
+    metrics:
+      - {{source: roof.dailyrainin, name: dailyrain}}
+''')
+            self.check_exit('validate', code)
+
     def test_station_identity_survives_projection(self):
         for change in ['inheritLabels: false', 'labels: {sensor: combined}']:
             self.yaml.write_text(self.config.replace('source: roof.temp', 'source: roof.temp\n        ' + change))
