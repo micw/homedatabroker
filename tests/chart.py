@@ -127,6 +127,18 @@ class Chart(unittest.TestCase):
                 self.assertEqual(rendered, defaults)
         self.render("inline", config=SOLAR, pushPorts=[8081])
 
+    def test_push_service_names_survive_normalization(self):
+        names = set()
+        for release in ['a.b', 'a-b', 'a' * 52 + 'b', 'a' * 52 + 'c']:
+            result = template(release, {'image': IMAGE, 'existingSecret': 'external', 'pushPorts': [8081]})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            name, = [d['metadata']['name'] for d in yaml.safe_load_all(result.stdout)
+                     if d and d['kind'] == 'Service']
+            self.assertLessEqual(len(name), 63)
+            self.assertRegex(name, r'^push-[a-z0-9-]+[a-z0-9]$')
+            names.add(name)
+        self.assertEqual(len(names), 4)
+
     def test_invalid_push_ports(self):
         for ports in [None, False, {}, 8081, ["8081"], [8081.5], [0], [1023], [65536],
                       [8081, 8080], [8081, 8081]]:

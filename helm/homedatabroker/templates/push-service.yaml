@@ -2,7 +2,8 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: push-{{ include "homedatabroker.fullname" . | replace "." "-" | trunc 58 | trimAll "-" }}
+  {{- $fullname := include "homedatabroker.fullname" . }}
+  name: push-{{ $fullname | replace "." "-" | trunc 47 | trimAll "-" }}-{{ $fullname | sha256sum | trunc 10 }}
   labels:
     {{- include "homedatabroker.labels" . | nindent 4 }}
 spec:

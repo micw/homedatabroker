@@ -122,6 +122,19 @@ class Ecowitt(unittest.TestCase):
                 self.yaml.write_text(self.config.replace(field, replacement))
                 self.check_exit('validate', 1)
 
+    def test_single_labeled_stations_and_legacy_rain(self):
+        single = self.config.replace('      - passkey: keyB\n        labels: {sensor: west}\n', '')
+        single = single.replace('    passkey: keyF', '    stations: [{passkey: keyF, labels: {sensor: west}}]')
+        self.yaml.write_text(single)
+        self.check_exit('validate', 0)
+        for field in ['inheritLabels: false', 'labels: {sensor: overwritten}']:
+            self.yaml.write_text(single.replace('source: field.temp', 'source: field.temp\n        ' + field))
+            self.check_exit('validate', 1)
+        for labels in ['', 'labels: {unit: ""}', 'labels: {unit: in}']:
+            rain = f'- source: roof.dailyrain\n      - source: roof.dailyrainin\n        name: dailyrain\n        {labels}'
+            self.yaml.write_text(self.config.replace('- source: roof.temp', rain))
+            self.check_exit('validate', 0 if labels.endswith('in}') else 1)
+
     def test_station_identity_survives_projection(self):
         for change in ['inheritLabels: false', 'labels: {sensor: combined}']:
             self.yaml.write_text(self.config.replace('source: roof.temp', 'source: roof.temp\n        ' + change))

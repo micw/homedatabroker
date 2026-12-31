@@ -208,8 +208,8 @@ def weather(directory, broker, vm):
     fields = dict(tempf=68, tempinf=59, humidity=42, humidityin=50, baromrelin=29.92,
                   baromabsin=30, windspeedmph=10, windgustmph=12, maxdailygust=14,
                   winddir=90, rainratein=1, solarradiation=432, uv=2, wh65batt=0)
-    for suffix in ['event', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'total']:
-        fields[suffix + 'rainin'] = 1
+    for level, suffix in enumerate(['event', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'total'], 1):
+        fields[suffix + 'rainin'] = level
     for fixture, stations, count in [('ecowitt', ['station'], 11), ('ecowitt-multi', ['east', 'west'], 20)]:
         spec = yaml.safe_load((Path(__file__).parent / 'fixtures' / (fixture + '.yaml')).read_text())
         push = port()
@@ -239,14 +239,39 @@ def weather(directory, broker, vm):
             data = [(m, value) for m, _, value in rows if m.get('sensor') == sensor]
             if len(data) != count or len({tuple(sorted(m.items())) for m, _ in data}) != count:
                 raise AssertionError((sensor, data))
-            for name, labels, expected in [
-                    ('temperature', {'type': 'outside'} if sensor == 'home' else {'loc': 'out'}, 20 + i * 5),
-                    ('rain', {'period': 'day'} if sensor == 'home' else {'time': 'day'}, 25.4 if sensor == 'home' else 1),
-                    ('wind_speed', {'period' if sensor == 'home' else 'time': 'instant'}, 16.09344)]:
-                if (dict(labels, __name__=name, sensor=sensor,
-                         **({'unit': {'temperature': '°C', 'rain': 'mm', 'wind_speed': 'km/h'}[name]}
-                            if sensor == 'home' else {})), expected) not in data:
-                    raise AssertionError((name, sensor, expected, data))
+            def sample(name, value, **labels):
+                return dict(labels, __name__=name, sensor=sensor), value
+
+            expected = [sample('wind_direction', 90)]
+            if sensor == 'home':
+                expected.extend([
+                    # VM v1.156 raw export of the exact 1013.2074811900272 hPa sample.
+                    sample('airPressure', 1013.20748119, unit='hPa'),
+                    sample('rainrate', 25.4, unit='mm/h'),
+                    sample('rain', 25.4, period='event', unit='mm'),
+                    sample('rain', 76.2, period='day', unit='mm'),
+                    sample('wind_speed', 16.09344, period='instant', unit='km/h'),
+                    sample('wind_speed', 19.312128, period='gust', unit='km/h'),
+                    sample('wind_speed', 22.530816, period='maxdailygust', unit='km/h'),
+                    sample('temperature', 20, type='outside', unit='°C'),
+                    sample('temperature', 20, type='feelslike', unit='°C'),
+                    sample('humidity', 42, type='outside', unit='%'),
+                ])
+            else:
+                expected.extend([
+                    sample('temperature', 15, loc='in'), sample('temperature', 20 + i * 5, loc='out'),
+                    sample('air_humidity', 50, loc='in'), sample('air_humidity', 42, loc='out'),
+                    sample('air_pressure', 1015.9165921023, loc='in'),
+                    sample('wind_speed', 16.09344, time='instant'),
+                    sample('wind_speed', 19.312128, time='gust'),
+                    sample('wind_speed', 22.530816, time='day'),
+                    sample('rain_rate', 1), sample('solar_radiation', 432),
+                    sample('uv_index', 2), sample('battery_state', 0, loc='out'),
+                ])
+                for level, period in enumerate(['event', 'hour', 'day', 'week', 'month', 'year', 'total'], 1):
+                    expected.append(sample('rain', level, time=period))
+            if len(expected) != count or any(item not in data for item in expected):
+                raise AssertionError([item for item in expected if item not in data])
             print('Ecowitt series verified:', sensor, count)
 
 

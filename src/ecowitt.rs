@@ -8,7 +8,7 @@ use crate::{
 use hdb_config::{Config, Cursor, Diagnostic, Errors, Fields, Record};
 use hyper::{StatusCode, header};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
     time::{Instant, SystemTime},
 };
@@ -141,44 +141,76 @@ impl Record for Ecowitt {
     }
 }
 
-// Check the labels after applying each output rule. A single shared MQTT
-// payload cannot represent more than one station on a fixed topic.
+// Station labels must survive projection, including on one-station routes.
+// A console line or a static MQTT topic cannot distinguish multiple stations.
 pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
-    for source in &plan.sources {
-        let Source::Ecowitt(eco) = &source.config else {
-            continue;
-        };
-        if eco.stations.len() < 2 {
-            continue;
+    let stations: BTreeMap<_, _> = plan
+        .sources
+        .iter()
+        .filter_map(|s| match &s.config {
+            Source::Ecowitt(eco) => Some((s.id.as_str(), eco)),
+            _ => None,
+        })
+        .collect();
+    if stations.is_empty() {
+        return Ok(());
+    }
+    let check_plain = |id: &str| {
+        if let Some(eco) = stations.get(id)
+            && eco.stations.len() > 1
+        {
+            return Err(eco.site.clone());
         }
-        for out in &plan.outputs {
-            match &out.config {
-                Output::Mqtt(m) if m.routes.iter().any(|r| r.source_id() == source.id) => {
-                    return Err(eco.site.clone());
+        Ok(())
+    };
+    for out in &plan.outputs {
+        match &out.config {
+            Output::Mqtt(m) => {
+                for r in &m.routes {
+                    check_plain(r.source_id())?;
                 }
-                Output::Console(console)
-                    if console.metrics.iter().any(|r| {
-                        r.source
-                            .split_once('.')
-                            .is_some_and(|(id, _)| id == source.id)
-                    }) =>
-                {
-                    return Err(eco.site.clone());
+            }
+            Output::Console(c) => {
+                for r in &c.metrics {
+                    if let Some((id, _)) = r.source.split_once('.') {
+                        check_plain(id)?;
+                    }
                 }
-                Output::OpenMetrics(http) => {
-                    for r in http.metrics.iter().filter(|r| r.source_id() == source.id) {
-                        // No rule may set a station key, even if a different
-                        // station uses that key only on some reports.
-                        if !r.inherit_labels
-                            || eco.stations.iter().any(|station| {
-                                station.labels.keys().any(|k| r.labels.contains_key(k))
-                            })
+            }
+            Output::OpenMetrics(http) => {
+                let mut seen = HashSet::new();
+                for r in &http.metrics {
+                    let Some(eco) = stations.get(r.source_id()) else {
+                        continue;
+                    };
+                    if http.metrics.len() > 512 || r.labels.len() > 16 {
+                        return Err(Diagnostic {
+                            message: "Ecowitt output exceeds rule or label limit",
+                            ..eco.site.clone()
+                        });
+                    }
+                    let name = r.name.as_deref().unwrap_or_else(|| r.metric_name());
+                    for station in &eco.stations {
+                        if (!r.inherit_labels && !station.labels.is_empty())
+                            || station.labels.keys().any(|k| r.labels.contains_key(k))
                         {
                             return Err(eco.site.clone());
                         }
+                        // Match the HTTP encoder: blank labels are not on the wire.
+                        let labels: BTreeMap<_, _> = station
+                            .labels
+                            .iter()
+                            .chain(&r.labels)
+                            .filter(|(k, v)| !crate::java_blank(k) && !crate::java_blank(v))
+                            .collect();
+                        if !seen.insert((name, labels)) {
+                            return Err(Diagnostic {
+                                message: "duplicate Ecowitt output series",
+                                ..eco.site.clone()
+                            });
+                        }
                     }
                 }
-                _ => (),
             }
         }
     }

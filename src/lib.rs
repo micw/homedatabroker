@@ -133,6 +133,7 @@ struct Loader {
     files: usize,
     bytes: u64,
     ids: HashSet<(String, String)>,
+    push_routes: HashSet<(std::net::SocketAddr, String)>,
     plan: Plan,
     errors: Errors,
 }
@@ -268,13 +269,10 @@ impl Loader {
                 if let (Some(id), Some(config)) =
                     (id, ecowitt::Ecowitt::decode_fields(fields, errors))
                 {
-                    let duplicate = self.plan.sources.iter().any(|source| {
-                        let Source::Ecowitt(other) = &source.config else {
-                            return false;
-                        };
-                        other.listen == config.listen && other.path == config.path
-                    });
-                    if duplicate {
+                    if !self
+                        .push_routes
+                        .insert((config.listen, config.path.clone()))
+                    {
                         path.error(errors, "duplicate HTTP push route");
                     }
                     self.plan.sources.push(Component {
