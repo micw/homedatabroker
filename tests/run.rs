@@ -11,6 +11,20 @@ const FIXTURE: &str = include_str!(concat!(
 ));
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[test]
+fn version_does_not_need_configuration() {
+    let output = Command::new(env!("CARGO_BIN_EXE_homedatabroker"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        concat!("homedatabroker ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(output.stderr.is_empty());
+}
+
 struct Run {
     dir: PathBuf,
     child: Child,

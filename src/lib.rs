@@ -297,7 +297,12 @@ impl Loader {
                 if let (Some(id), Some(config)) =
                     (id, serial::Serial::decode_fields(fields, errors))
                 {
-                    if self.plan.sources.iter().any(|s| matches!(&s.config,Source::Serial(other) if other.port()==config.port())) {at.error(errors,"duplicate serial port");}
+                    let duplicate = self.plan.sources.iter().any(|source| {
+                        matches!(&source.config, Source::Serial(other) if other.port() == config.port())
+                    });
+                    if duplicate {
+                        at.error(errors, "duplicate serial port");
+                    }
                     self.plan.sources.push(Component {
                         id,
                         config: Source::Serial(config),

@@ -138,6 +138,62 @@ pub(crate) async fn run(
     }
 }
 
+// SML escape words are four-byte aligned only *within* a frame. A lost
+// byte can leave the decoder blind to every subsequent aligned start.
+// Track one candidate per alignment, lazily allocating alternatives only
+// after a possible start inside an unfinished telegram. Never discard an
+// in-progress frame just because its data contains an unaligned marker.
+#[derive(Default)]
+struct Stream {
+    recent: u64,
+    alignment: usize,
+    active: [bool; 4],
+    candidates: [Option<sml_kit::Decoder<Vec<u8>>>; 4],
+}
+
+impl Stream {
+    fn push(&mut self, byte: u8, stats: &metrics::Source) -> Option<Vec<sml::Reading>> {
+        const START: [u8; 8] = [27, 27, 27, 27, 1, 1, 1, 1];
+        self.recent = (self.recent << 8) | u64::from(byte);
+        self.alignment = (self.alignment + 1) % 4;
+        for (index, slot) in self.candidates.iter_mut().enumerate() {
+            if !self.active[index] {
+                continue;
+            }
+            let Some(decoder) = slot else { continue };
+            match decoder.push(byte) {
+                Ok(None) => (),
+                Ok(Some(frame)) => {
+                    let rows = sml::readings(frame);
+                    if rows.is_some() {
+                        if self.active.iter().filter(|&&a| a).count() > 1 {
+                            stats.packet(true, false);
+                        }
+                        self.active.fill(false);
+                        self.recent = 0;
+                        return rows;
+                    }
+                    self.active[index] = false;
+                    stats.packet(true, false);
+                }
+                Err(error) => {
+                    // UnexpectedStart has already synchronized to the new frame.
+                    self.active[index] = matches!(error, sml_kit::Error::UnexpectedStart);
+                    stats.packet(true, false);
+                }
+            }
+        }
+        if self.recent == u64::from_be_bytes(START) && !self.active[self.alignment] {
+            let decoder = self.candidates[self.alignment]
+                .get_or_insert_with(|| sml_kit::Decoder::new(vec![0; sml::MAX_PACKET]));
+            decoder.reset();
+            decoder.push_slice(&START, |_| {});
+            self.active[self.alignment] = true;
+        }
+        None
+    }
+}
+
 async fn read_frames(
     port: &Tty,
     id: &str,
@@ -145,7 +201,7 @@ async fn read_frames(
     stats: &metrics::Source,
     emit: &impl Fn(MeasurementBatch) -> WorkerResult,
 ) -> WorkerResult {
-    let mut decoder = sml_kit::Decoder::new(vec![0; sml::MAX_PACKET]);
+    let mut stream = Stream::default();
     let mut bytes = [0u8; 1024];
     loop {
         worker.checkpoint();
@@ -177,13 +233,7 @@ async fn read_frames(
             Err(_) => return Ok(()),
         };
         for &byte in &bytes[..n] {
-            let rows = match decoder.push(byte) {
-                Ok(None) => continue,
-                Ok(Some(frame)) => sml::readings(frame),
-                Err(_) => None,
-            };
-            let Some(rows) = rows else {
-                stats.packet(true, false);
+            let Some(rows) = stream.push(byte, stats) else {
                 continue;
             };
             if rows.is_empty() {

@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     }
     let usage = || {
         eprintln!(
-            "Usage: homedatabroker validate --config FILE | run --config FILE [--health-listen IP:PORT]"
+            "Usage: homedatabroker --version | validate --config FILE | run --config FILE [--health-listen IP:PORT]"
         );
         ExitCode::from(2)
     };

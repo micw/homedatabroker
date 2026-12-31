@@ -123,6 +123,20 @@ class Serial(unittest.TestCase):
         self.check_open(slave)
         self.shutdown()
 
+    def test_unaligned_truncation_does_not_swallow_following_frames(self):
+        writer, slave = self.pair()
+        self.port.symlink_to(os.ttyname(slave))
+        self.start()
+        self.check_open(slave)
+        partial = frame(readings(999))
+        for offset in range(36, 40):
+            writer.write(partial[:offset] + frame(readings(111)) + frame(readings(222)))
+        self.until(lambda: self.console.read_text().count('\n') >= 24, 'realignment')
+        self.shutdown()
+        powers = [line.split(' = ')[1] for line in self.console.read_text().splitlines()
+                  if 'meter.powerTotal' in line]
+        self.assertEqual(powers, ['11.1 WATT', '22.2 WATT'] * 4)
+
     def test_stream_and_reconnect(self):
         self.start()
         self.connected(0)
