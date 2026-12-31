@@ -1,5 +1,8 @@
-//! Scheduled sums over a fixed set of unlabeled inputs (ADR 0013).
+//! Scheduled aggregates over fixed input keys.
 mod config;
+mod window;
+use config::{Operation, Statistic};
+use window::Window;
 #[cfg(test)]
 mod tests;
 
@@ -26,7 +29,13 @@ struct Last {
 #[derive(Default)]
 pub(crate) struct Inputs {
     slots: HashMap<MetricKey, usize>,
-    latest: Mutex<Vec<Option<Last>>>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    latest: Vec<Option<Last>>,
+    windows: Vec<Window>,
 }
 
 impl Inputs {
@@ -34,18 +43,25 @@ impl Inputs {
         if self.slots.is_empty() {
             return;
         }
-        let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for m in &batch.measurements {
-            if m.key.labels.is_empty()
-                && let Some(&slot) = self.slots.get(&m.key)
-            {
-                latest[slot] = Some(Last {
+            if let Some(&slot) = self.slots.get(&m.key) {
+                state.latest[slot] = Some(Last {
                     value: m.value.clone(),
                     received_at: batch.received_at,
                 });
             }
         }
+        for window in &mut state.windows {
+            window.observe(batch);
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Failure {
+    Missing,
+    Arithmetic,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +76,7 @@ struct Node {
     terms: Vec<Slot>,
     ttl: Option<Duration>,
     strict: bool,
+    window: Option<(usize, Statistic)>,
 }
 
 pub(crate) struct Program {
@@ -70,8 +87,8 @@ pub(crate) struct Program {
     derived: Vec<Option<Last>>,
 }
 
-fn error(sum: &config::Sum, message: &'static str) -> Diagnostic {
-    let at = &sum.location;
+fn error(metric: &config::Metric, message: &'static str) -> Diagnostic {
+    let at = &metric.location;
     Diagnostic {
         file: at.file.clone(),
         line: at.line,
@@ -93,32 +110,67 @@ impl Program {
             };
             let source = schedules.len();
             schedules.push(a.schedule);
-            for sum in &a.metrics {
-                count += sum.inputs.len();
+            for metric in &a.metrics {
+                count += metric.inputs.len() + usize::from(metric.weight.is_some());
                 if definitions.len() >= 256 {
-                    return Err(error(sum, "expected at most 256 aggregation results"));
+                    return Err(error(metric, "expected at most 256 aggregation results"));
                 }
                 if count > 4096 {
                     return Err(error(
-                        sum,
+                        metric,
                         "expected at most 4096 aggregation input references",
                     ));
                 }
                 let key = MetricKey {
                     source: SourceId(component.id.clone()),
-                    name: MetricName(sum.id.clone()),
+                    name: MetricName(metric.id.clone()),
                     labels: Default::default(),
                 };
                 if derived.insert(key.clone(), definitions.len()).is_some() {
-                    return Err(error(sum, "duplicate aggregation result"));
+                    return Err(error(metric, "duplicate aggregation result"));
                 }
-                definitions.push((source, key, sum));
+                definitions.push((source, key, metric));
             }
         }
         let mut slots = HashMap::new();
         let mut nodes = Vec::new();
-        for (source, key, sum) in &definitions {
-            let terms = sum
+        let mut windows = Vec::new();
+        for (source, key, metric) in &definitions {
+            if metric.operation != Operation::Sum {
+                let input = &metric.inputs[0].0;
+                if let Some(agg) =
+                    plan.sources
+                        .iter()
+                        .find_map(|component| match &component.config {
+                            Source::Aggregation(a) if component.id == input.source.0 => Some(a),
+                            _ => None,
+                        })
+                {
+                    return Err(error(
+                        metric,
+                        if agg.contains_metric(&input.name.0) {
+                            "expected a physical input, not an aggregation result"
+                        } else {
+                            "unknown metric on an aggregation source"
+                        },
+                    ));
+                }
+            }
+            let window = if let Operation::Window(statistic, span) = metric.operation {
+                if windows.len() >= window::MAX_WINDOWS {
+                    return Err(error(metric, "expected at most 16 aggregation windows"));
+                }
+                let index = windows.len();
+                windows.push(Window::new(
+                    metric.inputs[0].0.clone(),
+                    metric.weight.as_ref().map(|w| w.0.clone()),
+                    span,
+                ));
+                Some((index, statistic))
+            } else {
+                None
+            };
+            let terms = metric
                 .inputs
                 .iter()
                 .map(|config::Input(k)| {
@@ -133,10 +185,11 @@ impl Program {
             nodes.push(Node {
                 source: *source,
                 key: key.clone(),
-                unit: sum.unit.clone(),
+                unit: metric.unit.clone(),
                 terms,
-                ttl: sum.ttl,
-                strict: sum.require_all,
+                ttl: metric.ttl,
+                strict: metric.require_all,
+                window,
             });
         }
         // Bounded stable topological sort. Edges connect metrics, not whole sources.
@@ -160,9 +213,12 @@ impl Program {
             placed[i] = true;
             order.push(i);
         }
-        let latest = Mutex::new(vec![None; slots.len()]);
+        let state = Mutex::new(State {
+            latest: vec![None; slots.len()],
+            windows,
+        });
         Ok(Self {
-            inputs: Arc::new(Inputs { slots, latest }),
+            inputs: Arc::new(Inputs { slots, state }),
             schedules,
             derived: vec![None; nodes.len()],
             nodes,
@@ -178,47 +234,57 @@ impl Program {
         stats: &[metrics::Source],
         clear: impl Fn(&MetricKey),
     ) -> MeasurementBatch {
-        let physical = self
-            .inputs
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (physical, windows) = {
+            let mut state = self.inputs.state.lock().unwrap_or_else(|e| e.into_inner());
+            let windows: Vec<_> = state
+                .windows
+                .iter_mut()
+                .map(|w| w.snapshot(received_at))
+                .collect();
+            (state.latest.clone(), windows)
+        };
         let mut measurements = Vec::new();
         for &i in &self.order {
             let node = &self.nodes[i];
             if !due[node.source] {
                 continue;
             }
-            let terms: Vec<_> = node
-                .terms
-                .iter()
-                .filter_map(|slot| {
-                    let last = match slot {
-                        Slot::Physical(j) => physical[*j].as_ref(),
-                        Slot::Derived(j) => self.derived[*j].as_ref(),
-                    }?;
-                    if node.ttl.is_some_and(|ttl| {
-                        received_at.saturating_duration_since(last.received_at) > ttl
-                    }) {
-                        return None;
-                    }
-                    Some(&last.value)
-                })
-                .collect();
             let counters = &stats[node.source];
-            let missing = node.strict && terms.len() != node.terms.len();
-            let value = if missing {
-                None
+            let value = if let Some((index, statistic)) = node.window {
+                windows[index]
+                    .as_ref()
+                    .map_err(|e| *e)
+                    .and_then(|w| w.evaluate(statistic, received_at, node.ttl))
             } else {
-                Value::checked_sum(terms)
+                let terms: Vec<_> = node
+                    .terms
+                    .iter()
+                    .filter_map(|slot| {
+                        let last = match slot {
+                            Slot::Physical(j) => physical[*j].as_ref(),
+                            Slot::Derived(j) => self.derived[*j].as_ref(),
+                        }?;
+                        if node.ttl.is_some_and(|ttl| {
+                            received_at.saturating_duration_since(last.received_at) > ttl
+                        }) {
+                            return None;
+                        }
+                        Some(&last.value)
+                    })
+                    .collect();
+                if node.strict && terms.len() != node.terms.len() {
+                    Err(Failure::Missing)
+                } else {
+                    // Last is the strict, single-input case without implicit zero.
+                    Value::checked_sum(terms).ok_or(Failure::Arithmetic)
+                }
             };
             // A due None is an update. A non-due result was left alone above.
-            self.derived[i] = value.as_ref().map(|v| Last {
+            self.derived[i] = value.as_ref().ok().map(|v| Last {
                 value: v.clone(),
                 received_at,
             });
-            if let Some(value) = value {
+            if let Ok(value) = value {
                 counters.measurements(1);
                 measurements.push(Measurement {
                     key: node.key.clone(),
@@ -227,7 +293,7 @@ impl Program {
                     timestamp,
                 });
             } else {
-                counters.unavailable(!missing);
+                counters.unavailable(matches!(value, Err(Failure::Arithmetic)));
                 clear(&node.key);
             }
         }
@@ -261,9 +327,8 @@ impl Program {
             }
             let due: Vec<_> = deadlines.iter().map(|&deadline| deadline <= now).collect();
             let batch = self.evaluate(&due, Instant::now(), now, &stats, &clear);
-            if !batch.measurements.is_empty() {
-                emit(batch)?;
-            }
+            // Even an empty tick can commit staged invalidations.
+            emit(batch)?;
             let finished = SystemTime::now();
             for (i, deadline) in deadlines.iter_mut().enumerate() {
                 if due[i] {

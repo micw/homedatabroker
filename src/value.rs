@@ -1,5 +1,5 @@
 //! Decimal invariants at the measurement boundary (ADR 0010).
-use bigdecimal::{BigDecimal, Zero, num_bigint::BigInt};
+use bigdecimal::{BigDecimal, Signed, Zero, num_bigint::BigInt};
 use std::{fmt, str::FromStr};
 
 const MAX_TOKEN_BYTES: usize = 256;
@@ -62,6 +62,10 @@ impl From<u64> for Value {
 }
 
 impl Value {
+    pub(crate) fn decimal(&self) -> &BigDecimal {
+        &self.0
+    }
+
     /// Both types fit the resource limits by construction. Widen before negation.
     pub fn from_scaled_integer(mantissa: i128, exponent: i8) -> Self {
         Self(BigDecimal::new(mantissa.into(), -i64::from(exponent)))
@@ -123,6 +127,54 @@ impl Value {
             BigInt::from_radix_be(sign, kept, 10)?,
             scale,
         )))
+    }
+
+    /// Sum exactly before dividing. Preserve terminating quotients; round
+    /// recurring quotients once, half-even, to 34 significant decimal digits.
+    pub(crate) fn checked_mean<'a>(values: impl Iterator<Item = &'a Value>) -> Option<Self> {
+        let mut sum = BigDecimal::zero();
+        let mut count = 0u32;
+        for value in values {
+            count += 1;
+            if count > 4096 {
+                return None;
+            }
+            sum += &value.0;
+        }
+        if count == 0 {
+            return None;
+        }
+        if sum.is_zero() {
+            return Some(Self::from(0_i64));
+        }
+        // 12 extra decimal places cover every terminating divisor <= 4096
+        // (2^12). At least 38 numerator digits guarantee 34 quotient digits.
+        let extra = 38u64.saturating_sub(sum.digits()).max(12);
+        let (coefficient, mut scale) = sum.into_bigint_and_scale();
+        let numerator = coefficient * BigInt::from(10).pow(extra as u32);
+        scale += extra as i64;
+        let mut quotient = &numerator / count;
+        if !(&numerator % count).is_zero() {
+            let drop = quotient
+                .to_str_radix(10)
+                .trim_start_matches('-')
+                .len()
+                .checked_sub(34)?;
+            let divisor = BigInt::from(count) * BigInt::from(10).pow(drop as u32);
+            quotient = &numerator / &divisor;
+            let twice = (&numerator % &divisor).magnitude() * 2u32;
+            let cmp = twice.cmp(divisor.magnitude());
+            if cmp.is_gt() || (cmp.is_eq() && quotient.bit(0)) {
+                quotient += if numerator.is_negative() { -1 } else { 1 };
+            }
+            scale -= drop as i64;
+        }
+        let mut mean = BigDecimal::new(quotient, scale).normalized();
+        if mean.fractional_digit_count() < -(MAX_SCALE as i64) {
+            mean = mean.with_scale(-(MAX_SCALE as i64));
+        }
+        (mean.digits() <= 256 && mean.fractional_digit_count() <= MAX_SCALE as i64)
+            .then_some(Self(mean))
     }
 
     /// Round only to check range. The actual wire value remains decimal.

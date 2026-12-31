@@ -1,5 +1,5 @@
 use crate::{
-    measurement::{MetricKey, MetricName, SourceId},
+    measurement::{Labels, MetricKey, MetricName, SourceId},
     runtime::schedule::Schedule,
 };
 use hdb_config::{Config, Cursor, Diagnostic, Errors, Fields, Record};
@@ -7,7 +7,13 @@ use std::time::Duration;
 
 pub struct Aggregation {
     pub(super) schedule: Schedule,
-    pub(super) metrics: Vec<Sum>,
+    pub(super) metrics: Vec<Metric>,
+}
+
+impl Aggregation {
+    pub(crate) fn contains_metric(&self, name: &str) -> bool {
+        self.metrics.iter().any(|metric| metric.id == name)
+    }
 }
 
 impl Record for Aggregation {
@@ -31,7 +37,24 @@ impl Record for Aggregation {
     }
 }
 
-pub(super) struct Sum {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Operation {
+    Sum,
+    Last,
+    Window(Statistic, Duration),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Statistic {
+    Avg,
+    Min,
+    Max,
+    CircularMean,
+}
+
+pub(super) struct Metric {
+    pub operation: Operation,
+    pub weight: Option<Input>,
     pub id: String,
     pub unit: Option<String>,
     pub inputs: Vec<Input>,
@@ -40,7 +63,7 @@ pub(super) struct Sum {
     pub location: Diagnostic,
 }
 
-impl Config for Sum {
+impl Config for Metric {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let mut f = c.fields(errors)?;
         let at = f.location("id");
@@ -55,12 +78,37 @@ impl Config for Sum {
             path: at.path,
             message: "",
         };
-        let at = f.location("aggregation");
-        if f.read::<String>("aggregation", errors)
-            .is_some_and(|op| op != "sum")
-        {
-            at.error(errors, "expected sum");
-        }
+        let op_at = f.location("aggregation");
+        let operation = match f.read::<String>("aggregation", errors).as_deref() {
+            Some("sum") => Some(Operation::Sum),
+            Some("last") => Some(Operation::Last),
+            Some(op @ ("avg" | "min" | "max" | "circularMean")) => {
+                let statistic = match op {
+                    "avg" => Statistic::Avg,
+                    "min" => Statistic::Min,
+                    "max" => Statistic::Max,
+                    _ => Statistic::CircularMean,
+                };
+                let at = f.location("window");
+                match f.read::<Option<Expiry>>("window", errors) {
+                    Some(Some(Expiry(d))) if !d.is_zero() => Some(Operation::Window(statistic, d)),
+                    Some(Some(_)) => {
+                        at.error(errors, "expected a positive window");
+                        None
+                    }
+                    Some(None) => {
+                        op_at.error(errors, "this aggregation requires a positive window");
+                        None
+                    }
+                    None => None,
+                }
+            }
+            Some(_) => {
+                op_at.error(errors, "expected sum, last, avg, min, max or circularMean");
+                None
+            }
+            None => None,
+        };
         let at = f.location("unit");
         let unit = f.read::<Option<String>>("unit", errors);
         if let Some(Some(s)) = &unit
@@ -73,13 +121,58 @@ impl Config for Sum {
         if inputs.as_ref().is_some_and(|v| v.len() > 256) {
             at.error(errors, "expected at most 256 inputs per sum");
         }
-        let require_all = f.read_or("requireAllInputs", errors, || false);
+        let mut weight = None;
+        let mut labels = Labels::new();
+        let require_all = if operation == Some(Operation::Sum) {
+            f.read_or("requireAllInputs", errors, || false)
+        } else {
+            if inputs.as_ref().is_some_and(|v| v.len() != 1) {
+                at.error(errors, "expected exactly one input");
+            }
+            let at = f.location("inputLabels");
+            if let Some(map) = f.read_or("inputLabels", errors, Labels::new) {
+                if map.len() > 16
+                    || map
+                        .iter()
+                        .any(|(k, v)| k.trim().is_empty() || k.len() > 256 || v.len() > 256)
+                {
+                    at.error(
+                        errors,
+                        "expected at most 16 labels with nonblank names, up to 256 bytes each",
+                    );
+                } else {
+                    labels = map;
+                }
+            }
+            if matches!(
+                operation,
+                Some(Operation::Window(Statistic::CircularMean, _))
+            ) {
+                let at = f.location("weightMetric");
+                if let Some(Some(Input(mut key))) = f.read("weightMetric", errors) {
+                    if let Some([Input(input)]) = inputs.as_deref()
+                        && (key.source != input.source || &key == input)
+                    {
+                        at.error(errors, "expected a different metric from the same source");
+                    }
+                    key.labels = labels.clone();
+                    weight = Some(Input(key));
+                }
+            }
+            Some(true)
+        };
         let ttl = f.read::<Option<Expiry>>("expireInputsAfter", errors);
         f.finish(errors);
+        let mut inputs = inputs?;
+        if let [Input(input)] = inputs.as_mut_slice() {
+            input.labels = labels;
+        }
         Some(Self {
+            operation: operation?,
+            weight,
             id: id?,
             unit: unit?,
-            inputs: inputs?,
+            inputs,
             require_all: require_all?,
             ttl: ttl?.map(|t| t.0),
             location,
