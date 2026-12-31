@@ -151,7 +151,10 @@ impl Snapshot {
         }
         // Accumulate and compare in decimal, even when individual speeds or
         // their sum cannot be represented in binary64. Equality is unavailable.
-        let limit = &total * BigDecimal::new(1.into(), 12);
+        // Reserve 1e-15 of total weight for binary64 unit-vector error.
+        // Otherwise rotating an exactly antipodal pair can reintroduce a
+        // direction at the inclusive 1e-12 cancellation boundary.
+        let limit = &total * BigDecimal::new(1001.into(), 15);
         if &x * &x + &y * &y <= &limit * &limit {
             return Err(Failure::Missing);
         }
@@ -205,6 +208,19 @@ mod tests {
             sample(180, "999999999999"),
         ]);
         assert!(matches!(threshold.circular_mean(), Err(Failure::Missing)));
+        for samples in [
+            vec![sample(45, "1000000000001"), sample(225, "999999999999")],
+            vec![
+                sample(0, "1000000000002"),
+                sample(120, "999999999999"),
+                sample(240, "999999999999"),
+            ],
+        ] {
+            assert!(matches!(
+                Snapshot(samples).circular_mean(),
+                Err(Failure::Missing)
+            ));
+        }
         let above = Snapshot(vec![
             sample(0, "1000000000002"),
             sample(180, "999999999999"),
