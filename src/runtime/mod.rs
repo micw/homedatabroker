@@ -4,6 +4,7 @@ pub mod health;
 pub(crate) mod metrics;
 mod pipeline;
 mod probes;
+pub(crate) mod push;
 pub mod queue;
 pub(crate) mod schedule;
 

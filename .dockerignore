@@ -5,6 +5,7 @@
 !src/*.rs
 !src/aggregation/*.rs
 !src/http/*.rs
+!src/ecowitt/*.rs
 !src/mqtt/*.rs
 !src/modbus/*.rs
 !src/runtime/*.rs

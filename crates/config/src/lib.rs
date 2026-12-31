@@ -25,7 +25,7 @@ use std::{
 };
 use yaml::{Kind, Node};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Diagnostic {
     pub file: PathBuf,
     pub line: usize,

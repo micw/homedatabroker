@@ -357,6 +357,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sml-kit",
+ "subtle",
  "tokio",
 ]
 

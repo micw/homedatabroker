@@ -20,7 +20,7 @@ pub(super) fn metric_name(text: &str) -> bool {
     identifier(text, true)
 }
 
-pub(super) fn valid_labels(labels: &Labels) -> bool {
+pub(crate) fn valid_labels(labels: &Labels) -> bool {
     labels
         .keys()
         .all(|k| !k.contains(['\n', '\r']) && (crate::java_blank(k) || identifier(k, false)))

@@ -126,11 +126,16 @@ pub async fn run_with_probes(
     let mut telemetry = metrics::Metrics::default();
     let mut generators = Vec::new();
     let mut brokers = Vec::new();
+    let mut pushes = Vec::new();
     #[cfg(target_os = "linux")]
     let mut ports = Vec::new();
     let mut groups = crate::modbus::Groups::default();
     for crate::Component { id, config } in plan.sources {
         match config {
+            crate::Source::Ecowitt(config) => {
+                let stats = telemetry.source(metrics::Kind::Ecowitt);
+                pushes.push((config.listen, config.path.clone(), (id, config, stats)));
+            }
             crate::Source::Aggregation(_) => {
                 sum_stats.push(telemetry.source(metrics::Kind::Aggregation))
             }
@@ -160,6 +165,7 @@ pub async fn run_with_probes(
         ),
         None => None,
     };
+    let listeners = super::push::bind(pushes).await?;
     let mut tasks = Supervisor::default();
     let mut outputs = HashMap::new();
     let mut stats = Vec::new();
@@ -197,6 +203,25 @@ pub async fn run_with_probes(
         outputs: Arc::new(outputs),
         inputs: program.inputs.clone(),
     };
+    for listener in listeners {
+        let sink = ingress.clone();
+        tasks.source(|worker| {
+            listener.serve(
+                worker,
+                move |(id, config, stats), headers, bytes| match config.report(id, headers, bytes) {
+                    Ok(batch) => {
+                        stats.measurements(batch.measurements.len());
+                        sink.receive(&batch, stats)?;
+                        Ok(hyper::StatusCode::NO_CONTENT)
+                    }
+                    Err(status) => {
+                        stats.rejected_push(status == hyper::StatusCode::FORBIDDEN);
+                        Ok(status)
+                    }
+                },
+            )
+        });
+    }
     if !sum_stats.is_empty() {
         let sink = ingress.clone();
         let clear = ingress.clone();

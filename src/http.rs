@@ -1,6 +1,7 @@
 //! Serial, best-effort VictoriaMetrics import. See ADR 0007.
 mod config;
 mod encode;
+pub(crate) use encode::valid_labels;
 mod retry;
 #[cfg(test)]
 mod tests;

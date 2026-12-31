@@ -1,6 +1,7 @@
 //! HomeDataBroker domain types and offline configuration.
 
 pub mod aggregation;
+pub mod ecowitt;
 pub mod http;
 pub mod measurement;
 pub mod modbus;
@@ -81,6 +82,7 @@ pub enum Output {
 pub enum Source {
     Aggregation(aggregation::Aggregation),
     Dummy(Dummy),
+    Ecowitt(ecowitt::Ecowitt),
     Mqtt(mqtt::Mqtt),
     Modbus(modbus::Modbus),
     #[cfg(target_os = "linux")]
@@ -141,6 +143,7 @@ pub fn load(file: &Path) -> Result<Plan, Vec<Diagnostic>> {
     loader.visit(file, None);
     let plan = loader.errors.finish(loader.plan)?;
     aggregation::Program::compile(&plan).map_err(|why| vec![why])?;
+    ecowitt::validate_routes(&plan).map_err(|why| vec![why])?;
     Ok(plan)
 }
 
@@ -260,6 +263,26 @@ impl Loader {
             }
         }
         match (section, kind.as_deref()) {
+            ("sources", Some("ecowitt")) => {
+                let path = fields.location("path");
+                if let (Some(id), Some(config)) =
+                    (id, ecowitt::Ecowitt::decode_fields(fields, errors))
+                {
+                    let duplicate = self.plan.sources.iter().any(|source| {
+                        let Source::Ecowitt(other) = &source.config else {
+                            return false;
+                        };
+                        other.listen == config.listen && other.path == config.path
+                    });
+                    if duplicate {
+                        path.error(errors, "duplicate HTTP push route");
+                    }
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Ecowitt(config),
+                    });
+                }
+            }
             ("sources", Some("aggregation")) => {
                 if id.as_ref().is_some_and(|s| s.len() > 256) {
                     id_at.error(errors, "aggregation source ID exceeds 256 bytes");

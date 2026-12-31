@@ -12,6 +12,7 @@ struct Counts {
     connected: bool,
     sessions_failed: u64,
     polls_failed: u64,
+    auth_failed: u64,
     missing: u64,
     overflow: u64,
     reconnects: u64,
@@ -37,6 +38,16 @@ impl Source {
         let mut c = self.counts();
         c.decode = c.decode.saturating_add(u64::from(decode_error));
         c.expansion = c.expansion.saturating_add(u64::from(expansion_error));
+    }
+
+    pub(crate) fn rejected_push(&self, auth: bool) {
+        let mut c = self.counts();
+        let counter = if auth {
+            &mut c.auth_failed
+        } else {
+            &mut c.decode
+        };
+        *counter = counter.saturating_add(1);
     }
 
     pub(crate) fn projection_failed(&self) {
@@ -91,6 +102,7 @@ impl Source {
 pub(super) enum Kind {
     Aggregation,
     Dummy,
+    Ecowitt,
     Mqtt,
     Modbus,
     #[cfg(target_os = "linux")]
@@ -207,6 +219,18 @@ impl Metrics {
                     "hdb_source_errors_total{{source=\"{i}\",reason=\"poll\"}} {}",
                     c.polls_failed
                 );
+            }
+            if *kind == Kind::Ecowitt {
+                for (reason, n) in [
+                    ("auth", c.auth_failed),
+                    ("decode", c.decode),
+                    ("projection", c.projection),
+                ] {
+                    let _ = writeln!(
+                        text,
+                        "hdb_source_errors_total{{source=\"{i}\",reason=\"{reason}\"}} {n}"
+                    );
+                }
             }
             if !kind.connected_source() {
                 continue;
