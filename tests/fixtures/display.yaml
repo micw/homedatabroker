@@ -1,0 +1,68 @@
+# Synthetic example: isolate the broker before running, since this owns retained topics.
+sources:
+  - id: weather
+    type: ecowitt
+    listen: 127.0.0.1:8081
+    unitSystem: metric
+    stations:
+      - passkey: synthetic-only
+        labels: {sensor: east}
+  - id: temperatures
+    type: mqtt
+    mqttHost: 127.0.0.1
+    subscribe:
+      - {topics: [sensor/water], metric: water, qos: 0, retained: ignore}
+      - {topics: [sensor/air], metric: air, qos: 0, retained: ignore}
+  - id: display
+    type: aggregation
+    cron: '0 * * * * *'
+    metrics:
+      - id: speed
+        aggregation: avg
+        inputMetrics: [weather.windspeed]
+        inputLabels: {sensor: east}
+        window: 10m
+        expireInputsAfter: 6m
+      - id: gust
+        aggregation: max
+        inputMetrics: [weather.windgust]
+        inputLabels: {sensor: east}
+        window: 10m
+        expireInputsAfter: 6m
+      - id: bearing
+        aggregation: last
+        inputMetrics: [weather.winddir]
+        inputLabels: {sensor: east}
+        expireInputsAfter: 6m
+      - id: direction
+        aggregation: circularMean
+        inputMetrics: [weather.winddir]
+        inputLabels: {sensor: east}
+        weightMetric: weather.windspeed
+        window: 10m
+      - {id: air, aggregation: last, inputMetrics: [temperatures.air], expireInputsAfter: 5m}
+      - {id: water, aggregation: last, inputMetrics: [temperatures.water], expireInputsAfter: 5m}
+outputs:
+  - id: screen
+    type: mqtt
+    mqttHost: 127.0.0.1
+    qos: 1
+    retain: true
+    publishOnChange: true
+    availability: {topic: display/availability}
+    messages:
+      - topic: display/wind
+        format: JSON
+        requireSources: [display.bearing]
+        fields:
+          speed_kn: {source: display.speed, divide: 1.852, round: 0, rounding: halfUp, required: true}
+          gust_kn: {source: display.gust, divide: 1.852, round: 0, rounding: halfUp}
+          direction:
+            source: display.direction
+            format: compass16
+            whenAtLeast: {source: display.speed, value: 1.852}
+      - topic: display/temperatures
+        format: JSON
+        fields:
+          air_c: {source: display.air, round: 1}
+          water_c: {source: display.water, round: 1}

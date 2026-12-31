@@ -232,7 +232,7 @@ impl Program {
         received_at: Instant,
         timestamp: SystemTime,
         stats: &[metrics::Source],
-        clear: impl Fn(&MetricKey),
+        mut clear: impl FnMut(&MetricKey),
     ) -> MeasurementBatch {
         let (physical, windows) = {
             let mut state = self.inputs.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,8 +307,7 @@ impl Program {
         mut self,
         worker: Worker,
         stats: Vec<metrics::Source>,
-        emit: impl Fn(MeasurementBatch) -> WorkerResult,
-        clear: impl Fn(&MetricKey),
+        mut emit: impl FnMut(MeasurementBatch, &[MetricKey]) -> WorkerResult,
     ) -> WorkerResult {
         let start = SystemTime::now();
         let mut deadlines: Vec<_> = self
@@ -326,9 +325,12 @@ impl Program {
                 continue;
             }
             let due: Vec<_> = deadlines.iter().map(|&deadline| deadline <= now).collect();
-            let batch = self.evaluate(&due, Instant::now(), now, &stats, &clear);
+            let mut missing = Vec::new();
+            let batch = self.evaluate(&due, Instant::now(), now, &stats, |k| {
+                missing.push(k.clone())
+            });
             // Even an empty tick can commit staged invalidations.
-            emit(batch)?;
+            emit(batch, &missing)?;
             let finished = SystemTime::now();
             for (i, deadline) in deadlines.iter_mut().enumerate() {
                 if due[i] {

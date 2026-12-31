@@ -40,6 +40,7 @@ fn preflight(plan: &Plan) -> WorkerResult {
             return Err("output ID exceeds 256 bytes");
         }
         match &output.config {
+            crate::Output::State(_) => {}
             crate::Output::Console(config) => {
                 for metric in &config.metrics {
                     *routes.entry(metric.source.clone()).or_insert(0usize) += 1;
@@ -168,9 +169,20 @@ pub async fn run_with_probes(
     let listeners = super::push::bind(pushes).await?;
     let mut tasks = Supervisor::default();
     let mut outputs = HashMap::new();
+    let mut states = Vec::new();
     let mut stats = Vec::new();
     for (index, output) in plan.outputs.into_iter().enumerate() {
         let (sender, counters) = match output.config {
+            crate::Output::State(config) => {
+                let (producer, session) = config.split();
+                let counters = crate::mqtt::state::Stats::default();
+                tasks.output(|worker| session.run(worker, counters.clone()));
+                let counters = Counters::State(counters);
+                telemetry.output(counters.clone());
+                stats.push((output.id, counters));
+                states.push(producer);
+                continue;
+            }
             crate::Output::Console(_) => {
                 let (tx, rx, counters) = queue::channel(64, 1024 * 1024)?;
                 let writer = console_thread()?;
@@ -224,14 +236,16 @@ pub async fn run_with_probes(
     }
     if !sum_stats.is_empty() {
         let sink = ingress.clone();
-        let clear = ingress.clone();
         tasks.source(|worker| {
-            program.run(
-                worker,
-                sum_stats,
-                move |batch| sink.forward(&batch),
-                move |key| clear.unavailable(key),
-            )
+            program.run(worker, sum_stats, move |batch, missing| {
+                for key in missing {
+                    sink.unavailable(key);
+                }
+                for state in &mut states {
+                    state.tick(&batch, missing);
+                }
+                sink.forward(&batch)
+            })
         });
     }
     for (generator, source_stats) in generators {

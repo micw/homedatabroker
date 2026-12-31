@@ -124,12 +124,14 @@ pub(super) enum Counters {
     Console(queue::Stats),
     Http(queue::Stats),
     Mqtt(crate::mqtt::latest::Stats),
+    State(crate::mqtt::state::Stats),
 }
 impl Counters {
     pub(super) fn telemetry(&self) -> (queue::Snapshot, std::time::Duration) {
         match self {
             Self::Console(s) | Self::Http(s) => s.telemetry(),
             Self::Mqtt(s) => s.telemetry(),
+            Self::State(s) => s.telemetry(),
         }
     }
 }
@@ -265,7 +267,11 @@ impl Metrics {
                 }
             }
         }
-        if self.outputs.iter().any(|o| matches!(o, Counters::Mqtt(_))) {
+        if self
+            .outputs
+            .iter()
+            .any(|o| matches!(o, Counters::Mqtt(_) | Counters::State(_)))
+        {
             header(
                 &mut text,
                 "hdb_output_connected",
@@ -273,7 +279,7 @@ impl Metrics {
                 "MQTT output session acknowledged by broker.",
             );
             for (i, (_, (s, _))) in outputs.iter().enumerate() {
-                if matches!(self.outputs[i], Counters::Mqtt(_)) {
+                if matches!(self.outputs[i], Counters::Mqtt(_) | Counters::State(_)) {
                     let _ = writeln!(
                         text,
                         "hdb_output_connected{{output=\"{i}\"}} {}",

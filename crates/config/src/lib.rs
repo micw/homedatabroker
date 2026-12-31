@@ -153,6 +153,10 @@ pub struct Fields<'a> {
 }
 
 impl<'a> Fields<'a> {
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
     /// A missing key has no mark of its own; point at its enclosing mapping.
     pub fn location(&self, name: &str) -> Cursor<'a> {
         let node = self.entries.get(name).map_or(self.parent.node, |(_, v)| *v);

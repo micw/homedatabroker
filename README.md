@@ -80,7 +80,7 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
 | `hdb_output_dropped_batches_total` | Deliveries refused at queue admission (capacity or size). |
 | `hdb_output_requests_total`, `hdb_output_retries_total` | HTTP attempts and the subset that are retries. |
-| `hdb_output_measurements_total` | Final `result`: `accepted`, `dropped` before admission, `invalid`, `oversize` after encoding, `rejected`, `unsent` or `unknown`. MQTT also reports `superseded` and `expired`; `accepted` means a local QoS 0 flush. A successful POST is not proof of storage. |
+| `hdb_output_measurements_total` | Final `result`: `accepted`, `dropped` before admission, `invalid`, `oversize` after encoding, `rejected`, `unsent` or `unknown`. MQTT also reports `superseded` and `expired`; `accepted` means a local QoS 0 flush for plain MQTT or PUBACK for a retained state publication. A successful POST is not proof of storage. |
 
 ### Numeric values and delivery limits
 
@@ -220,7 +220,17 @@ Each reference selects exactly one **unlabeled** `source.metric` before output m
 
 By default, missing or expired inputs contribute nothing and an entirely missing set produces `0`. With `requireAllInputs: true`, any missing input makes the result unavailable. This immediately replaces its previous value for downstream sums; neither HTTP nor console receives a fake zero. A sum not due retains its previous state. Due dependencies are calculated first, regardless of YAML order, without waiting for physical sources scheduled at the same time. Results use the calculation timestamp. Cycles and duplicate result IDs within a source are rejected. Limits: 256 sums, 256 terms per sum and 4096 references per plan. See [ADR 0013](docs/adr/0013-scheduled-sums.md).
 
-## MQTT output
+## RAM windows and retained JSON (after v2.0)
+
+The [display example](tests/fixtures/display.yaml) uses two literal MQTT temperature subscriptions, one labeled Ecowitt station and one scheduled calculation. No MQTT subscription to the published topics, no database reads, no local data files. Start with an isolated broker: **the output owns and clears its retained topics**, including on a cold start or graceful shutdown.
+
+- Use `last` for a single physical value, or `avg`, `min`, `max` and `circularMean` with a positive `window`. Each operation takes one physical `inputMetrics` reference. `inputLabels` selects an exact label set (default: no labels). Use a `weightMetric` for direction and speed reported together. Samples begin contributing immediately; a restart starts an empty window. At most 16 windows × 4096 samples. See [ADR 0018](docs/adr/0018-ram-windows.md).
+- `expireInputsAfter` checks freshness at scheduled ticks. It does not shorten a window. An unavailable value is absent, not zero. Keep related fields on the same schedule for a coherent snapshot. Ignore retained sensor messages when a reconnect must not reset their age.
+- Choose `messages` **instead of** `metrics` for a retained MQTT JSON output. It requires `qos: 1`, `retain: true`, `publishOnChange: true` and `availability.topic`. Define up to 16 messages with 1–32 fields each. Fields, gates and `requireSources` must refer to configured aggregation results. An absent optional field is omitted. An absent required field/source, empty object or oversized payload clears retained state.
+- Numeric fields allow positive `divide` and `round` (0–12 fractional places). `rounding` defaults to `halfEven`; use `halfUp` with `round` for positive wind speeds. Division without `round` uses up to 12 fractional places. `format: compass16` converts degrees to a compass point. `whenAtLeast` tests the raw value, before conversion or rounding.
+- The broker acknowledges retained publications with PUBACK. On reconnect the output refreshes all topics before announcing `online`. Subscribers must respect `offline`: a disconnected producer cannot clear stale broker state. `validate` rejects conflicting data or availability topics on the same configured host and port. Check aliases, bridges and other writers separately. See [ADR 0019](docs/adr/0019-mqtt-display.md).
+
+## Plain MQTT output
 
 ```yaml
 outputs:
@@ -249,6 +259,7 @@ python3 -B tests/ecowitt.py
 python3 -B tests/modbus.py
 python3 -B tests/aggregation.py
 python3 -B tests/publish.py
+python3 -B tests/display.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored

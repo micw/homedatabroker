@@ -15,6 +15,7 @@
 13. [MQTT value mapping](adr/0015-mqtt-value-map.md) for RAW and JSON states with numeric fallback.
 14. [Linux serial SML](adr/0016-serial-sml.md) and the v2.0 migration guide.
 15. [Ecowitt HTTP input](adr/0017-ecowitt.md) with shared listeners, multiple stations per endpoint and selectable metric or imperial output.
+16. [RAM windows](adr/0018-ram-windows.md) and [retained MQTT displays](adr/0019-mqtt-display.md).
 
 ## Potential ports after v2.0
 

@@ -10,7 +10,7 @@ use std::{collections::HashSet, time::Duration};
 use tokio::time::{self, Instant};
 
 pub struct Publisher {
-    broker: Broker,
+    pub(super) broker: Broker,
     pub(crate) routes: Vec<Rule>,
     max_age: Duration,
 }
