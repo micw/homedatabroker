@@ -105,37 +105,118 @@ impl Snapshot {
 
     fn circular_mean(&self) -> Result<Value, Failure> {
         let turn = BigDecimal::from(360);
-        let (mut x, mut y, mut total) = (0.0, 0.0, 0.0);
+        let quadrant = BigDecimal::from(90);
+        let one = BigDecimal::from(1);
+        let (mut x, mut y, mut total) = (
+            BigDecimal::default(),
+            BigDecimal::default(),
+            BigDecimal::default(),
+        );
         for sample in &self.0 {
-            // Reduce before conversion: a large whole-turn offset must not
-            // swallow the direction in the low decimal digits.
-            let degrees = (sample.value.decimal() % &turn)
+            // Reduce in decimal. Opposite directions use the same trig values
+            // with opposite signs, and cardinals use exactly sin(0), cos(0).
+            let mut degrees = sample.value.decimal() % &turn;
+            if degrees.is_negative() {
+                degrees += &turn;
+            }
+            let mut quarter = 0;
+            while degrees >= quadrant {
+                degrees -= &quadrant;
+                quarter += 1;
+            }
+            if degrees > 45 {
+                degrees -= &quadrant;
+                quarter = (quarter + 1) % 4;
+            }
+            let angle = degrees
                 .to_string()
                 .parse::<f64>()
                 .map_err(|_| Failure::Arithmetic)?;
-            let weight = match &sample.weight {
-                Some(speed) => speed
-                    .to_string()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|w| w.is_normal())
-                    .ok_or(Failure::Arithmetic)?,
-                None => 1.0,
+            let (sin, cos) = angle.to_radians().sin_cos();
+            let (dx, dy) = match quarter {
+                0 => (cos, sin),
+                1 => (-sin, cos),
+                2 => (-cos, -sin),
+                _ => (sin, -cos),
             };
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            x += weight * cos;
-            y += weight * sin;
+            let weight = sample.weight.as_ref().map_or(&one, Value::decimal);
+            let component = |v| {
+                Value::from_f64(v)
+                    .map(|v| weight * v.decimal())
+                    .map_err(|_| Failure::Arithmetic)
+            };
+            x += component(dx)?;
+            y += component(dy)?;
             total += weight;
         }
-        if !total.is_finite() {
-            return Err(Failure::Arithmetic);
-        }
-        if x.hypot(y) <= total * 1e-12 {
+        // Accumulate and compare in decimal, even when individual speeds or
+        // their sum cannot be represented in binary64. Equality is unavailable.
+        let limit = &total * BigDecimal::new(1.into(), 12);
+        if &x * &x + &y * &y <= &limit * &limit {
             return Err(Failure::Missing);
         }
-        let degrees = y.atan2(x).to_degrees().rem_euclid(360.0);
+        // A common power of ten keeps atan2 inputs in range without dividing
+        // or rounding the independent components before cancellation.
+        let scale = BigDecimal::new(
+            1.into(),
+            total.digits() as i64 - total.fractional_digit_count(),
+        );
+        let scaled = |v: BigDecimal| {
+            (v * &scale)
+                .to_string()
+                .parse::<f64>()
+                .map_err(|_| Failure::Arithmetic)
+        };
+        let degrees = scaled(y)?.atan2(scaled(x)?).to_degrees().rem_euclid(360.0);
         // Rounding near north can produce 360 instead of zero.
         Value::from_f64(if degrees >= 360.0 { 0.0 } else { degrees })
             .map_err(|_| Failure::Arithmetic)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(angle: i64, speed: &str) -> Arc<Sample> {
+        Arc::new(Sample {
+            at: Instant::now(),
+            value: Value::from(angle),
+            weight: Some(speed.parse().unwrap()),
+        })
+    }
+
+    #[test]
+    fn speed_scale_does_not_change_direction() {
+        for speed in ["1e-310", "1e400", "1e308", "1e-1024", "1e1024"] {
+            let pair = Snapshot(vec![sample(0, speed), sample(90, speed)]);
+            assert_eq!(
+                pair.circular_mean().ok(),
+                Some(Value::from(45_i64)),
+                "{speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn inclusive_cancellation_limit_uses_all_weighted_samples() {
+        let threshold = Snapshot(vec![
+            sample(0, "1000000000001"),
+            sample(180, "999999999999"),
+        ]);
+        assert!(matches!(threshold.circular_mean(), Err(Failure::Missing)));
+        let above = Snapshot(vec![
+            sample(0, "1000000000002"),
+            sample(180, "999999999999"),
+        ]);
+        assert_eq!(above.circular_mean().ok(), Some(Value::from(0_i64)));
+
+        let mut samples = vec![sample(0, "1")];
+        samples.resize(4095, sample(180, "1e-17"));
+        samples.push(sample(180, "0.99999999999799"));
+        assert!(matches!(
+            Snapshot(samples).circular_mean(),
+            Err(Failure::Missing)
+        ));
     }
 }
