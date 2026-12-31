@@ -34,12 +34,15 @@ fn preflight(plan: &Plan) -> WorkerResult {
     if plan.sources.len() > 32 || plan.outputs.len() > 8 {
         return Err("test pipeline supports at most 32 sources and 8 outputs");
     }
+    // A caller can compose or modify a public Plan after loading it.
+    crate::mqtt::state::validate(plan).map_err(|why| why.message)?;
     let mut routes = HashMap::new();
     for output in &plan.outputs {
         if output.id.len() > MAX_FIELD {
             return Err("output ID exceeds 256 bytes");
         }
         match &output.config {
+            // Validated together, including cross-output topic ownership.
             crate::Output::State(_) => {}
             crate::Output::Console(config) => {
                 for metric in &config.metrics {

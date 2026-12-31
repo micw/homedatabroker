@@ -107,7 +107,7 @@ impl Publisher {
                         .subscribe
                         .iter()
                         .flat_map(|s| &s.topics)
-                        .any(|filter| super::mapping::matches(&filter.0, &levels))
+                        .any(|filter| super::mapping::overlaps(&filter.0, &levels))
                 })
     }
 

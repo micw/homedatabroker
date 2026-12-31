@@ -112,7 +112,7 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
                     && m.subscribe
                         .iter()
                         .flat_map(|x| &x.topics)
-                        .any(|filter| super::mapping::matches(&filter.0, &levels))
+                        .any(|filter| super::mapping::overlaps(&filter.0, &levels))
             });
             if matches_input {
                 return Err(error(
@@ -223,34 +223,71 @@ impl Session {
         .await
     }
 }
+#[derive(Default)]
+struct Accounting {
+    snapshot: Snapshot,
+    flight: Option<(tokio::time::Instant, usize)>,
+}
+
 #[derive(Default, Clone)]
-pub(crate) struct Stats(Arc<Mutex<Snapshot>>);
+pub(crate) struct Stats(Arc<Mutex<Accounting>>);
 impl Stats {
-    fn counts(&self) -> MutexGuard<'_, Snapshot> {
+    fn counts(&self) -> MutexGuard<'_, Accounting> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn telemetry(&self) -> (Snapshot, Duration) {
-        (*self.counts(), Duration::ZERO)
+        let s = self.counts();
+        let mut snapshot = s.snapshot;
+        let age = if let Some((start, bytes)) = s.flight {
+            snapshot.in_flight_batches = 1;
+            snapshot.in_flight_samples = 1;
+            snapshot.pending_bytes = bytes;
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        (snapshot, age)
     }
     pub(super) fn connected(&self, on: bool) {
-        self.counts().mqtt_connected = on;
+        self.counts().snapshot.mqtt_connected = on;
     }
-    pub(super) fn attempted(&self) {
+    pub(super) fn attempted(&self, bytes: usize) {
         let mut s = self.counts();
-        s.attempts += 1;
-        s.in_flight_batches = 1;
+        s.snapshot.attempts = s.snapshot.attempts.saturating_add(1);
+        s.flight = Some((tokio::time::Instant::now(), bytes));
     }
     pub(super) fn failed(&self) {
-        self.counts().retries += 1;
+        let mut s = self.counts();
+        s.snapshot.retries = s.snapshot.retries.saturating_add(1);
     }
     pub(super) fn accepted(&self) {
         let mut s = self.counts();
-        s.accepted_samples += 1;
-        s.in_flight_batches = 0;
+        s.snapshot.accepted_samples = s.snapshot.accepted_samples.saturating_add(1);
+        s.flight = None;
     }
     pub(super) fn unknown(&self) {
         let mut s = self.counts();
-        s.unknown_samples += 1;
-        s.in_flight_batches = 0;
+        s.snapshot.unknown_samples = s.snapshot.unknown_samples.saturating_add(1);
+        s.flight = None;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn outstanding_state_charged_until_ack_or_cancellation() {
+    let stats = Stats::default();
+    for finish in [Stats::accepted, Stats::unknown] {
+        stats.attempted(42);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let (s, age) = stats.telemetry();
+        assert_eq!(
+            (s.in_flight_batches, s.pending_bytes, age),
+            (1, 42, Duration::from_secs(2))
+        );
+        finish(&stats);
+        let (s, age) = stats.telemetry();
+        assert_eq!(
+            (s.in_flight_batches, s.pending_bytes, age),
+            (0, 0, Duration::ZERO)
+        );
     }
 }

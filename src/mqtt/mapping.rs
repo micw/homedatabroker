@@ -447,6 +447,16 @@ impl Metric {
     }
 }
 
+// Brokers can rewrite a shared subscription before dispatch. Check both
+// interpretations for output conflicts even on MQTT 3.1.1 connections.
+pub(super) fn overlaps(filter: &str, levels: &[&str]) -> bool {
+    let shared = filter
+        .strip_prefix("$share/")
+        .and_then(|s| s.split_once('/').map(|(_, inner)| inner))
+        .or_else(|| filter.strip_prefix("$queue/"));
+    matches(filter, levels) || shared.is_some_and(|inner| matches(inner, levels))
+}
+
 // The library's matches() excludes even explicit $SYS subscriptions. MQTT only
 // excludes these names when the filter starts with a wildcard.
 pub(super) fn matches(filter: &str, levels: &[&str]) -> bool {

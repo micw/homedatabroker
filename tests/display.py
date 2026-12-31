@@ -213,9 +213,32 @@ class Display(unittest.TestCase):
         filters = re.findall(r'\t(\S+) \(QoS \d\)', self.log.read_text())
         self.assertCountEqual(filters, ['sensor/air', 'sensor/water'] + ['display/#'] * self.snapshots)
 
+    def test_documented_display_contract(self):
+        # Exercise the actual example with only endpoints and tick interval changed.
+        text = (Path(__file__).parent / 'fixtures' / 'display.yaml').read_text()
+        text = text.replace('127.0.0.1:8081', f'{HOST}:{self.push}')
+        text = text.replace('mqttHost: 127.0.0.1', f'mqttHost: {HOST}\n    mqttPort: {self.port}')
+        text = text.replace("cron: '0 * * * * *'", "cron: '* * * * * *'")
+        self.publish('sensor/air', '99', retain=True)
+        self.snapshot()
+        (self.root / 'display.yaml').write_text(text)
+        self.app = self.launch([Path(self.binary).resolve(), 'run', '--config', 'display.yaml'], self.app_log)
+        self.until(lambda: 'online' in self.events[STATUS] and
+                   'sensor/air (QoS 0)' in self.log.read_text() and
+                   'sensor/water (QoS 0)' in self.log.read_text(), 'fixture subscriptions')
+        self.publish('sensor/water', '4.75')
+        self.until(lambda: {'water_c': 4.8} in self.events[TEMPS], 'one fresh thermometer')
+        self.publish('sensor/air', '-2.5')
+        self.wind('synthetic-only', 10, 12, 270)
+        self.until(lambda: {'air_c': -2.5, 'water_c': 4.8} in self.events[TEMPS], 'both fresh thermometers')
+        self.until(lambda: {'speed_kn': 9, 'gust_kn': 10, 'direction': 'W'} in self.events[WIND], 'fixture wind')
+        self.shutdown()
+
     def test_feedback_rejected_before_connection(self):
         base = config(self.port, self.push, '3s')
-        for topic in (WIND, TEMPS, STATUS, 'display/+', 'display/#', '#'):
+        for topic in (WIND, TEMPS, STATUS, 'display/+', 'display/#', '#',
+                      '$share/test/display/#', '$share/test/display/wind',
+                      '$share/test/display/availability', '$queue/display/+'):
             with self.subTest(topic=topic):
                 f = self.root / 'overlap.yaml'
                 f.write_text(base.replace('[sensor/air]', f'["{topic}"]'))

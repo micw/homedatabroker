@@ -141,9 +141,10 @@ impl Session<'_> {
                 self.publish(topic, payload.clone()).await?;
                 *previous = Some(payload);
             }
-            // Catch up changes during refresh before advertising availability.
-            if !matches!(snapshots.has_changed(), Ok(false)) {
-                continue;
+            // One acknowledged pass suffices. A slow broker may never see a
+            // quiet pass. changed() below also sees updates made during ACKs.
+            if snapshots.has_changed().is_err() {
+                break;
             }
             if !online {
                 self.publish(availability.to_owned(), b"online".to_vec())
@@ -168,11 +169,12 @@ impl Session<'_> {
     }
 
     async fn publish(&self, topic: String, payload: Vec<u8>) -> Result<(), ()> {
+        let bytes = topic.len() + payload.len();
         let ticket = self
             .client
             .try_publish_tracked(topic, payload, PublishOptions::at_least_once().retained())
             .map_err(|_| ())?;
-        self.stats.attempted();
+        self.stats.attempted(bytes);
         let mut attempt = Attempt(Some(self.stats));
         match time::timeout(TIMEOUT, ticket.wait_async()).await {
             Ok(Ok(PublishResult::Qos1(_))) => {
