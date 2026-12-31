@@ -11,7 +11,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from time import monotonic, sleep
 
-from sml import frame, readings
+from sml import crc, frame, readings
 
 
 HOST = '127.0.0.1'
@@ -129,13 +129,30 @@ class Serial(unittest.TestCase):
         self.start()
         self.check_open(slave)
         partial = frame(readings(999))
-        for offset in range(36, 40):
+        offsets = [36, 37, 38, 39, len(partial) - 4]
+        for offset in offsets:
             writer.write(partial[:offset] + frame(readings(111)) + frame(readings(222)))
-        self.until(lambda: self.console.read_text().count('\n') >= 24, 'realignment')
+        self.until(lambda: self.console.read_text().count('\n') >= 6 * len(offsets), 'realignment')
         self.shutdown()
         powers = [line.split(' = ')[1] for line in self.console.read_text().splitlines()
                   if 'meter.powerTotal' in line]
-        self.assertEqual(powers, ['11.1 WATT', '22.2 WATT'] * 4)
+        self.assertEqual(powers, ['11.1 WATT', '22.2 WATT'] * len(offsets))
+
+    def test_unaligned_empty_frame_inside_server_id(self):
+        writer, slave = self.pair()
+        self.port.symlink_to(os.ttyname(slave))
+        self.start()
+        self.check_open(slave)
+        # SML escapes aligned words only. The unaligned marker in this
+        # 17-byte octet string is data, not a second meter telegram.
+        body = readings(111)[:-4].replace(b'\x0bfake-meter', b'\x81\x03X' + frame(b''))
+        message = body + b'\x63' + crc(body) + b'\x00'
+        pad = -len(message) % 4
+        data = b'\x1b' * 4 + b'\x01' * 4 + message + bytes(pad) + b'\x1b' * 4 + bytes([26, pad])
+        writer.write(data + crc(data))
+        self.until(lambda: 'meter.powerTotal = 11.1 WATT' in self.console.read_text(), 'outer frame')
+        self.assertIn(f'{DECODE} 0', self.get('/metrics'))
+        self.shutdown()
 
     def test_stream_and_reconnect(self):
         self.start()

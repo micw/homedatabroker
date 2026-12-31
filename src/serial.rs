@@ -138,57 +138,68 @@ pub(crate) async fn run(
     }
 }
 
-// SML escape words are four-byte aligned only *within* a frame. A lost
-// byte can leave the decoder blind to every subsequent aligned start.
-// Track one candidate per alignment, lazily allocating alternatives only
-// after a possible start inside an unfinished telegram. Never discard an
-// in-progress frame just because its data contains an unaligned marker.
+// A dropped byte shifts the four-byte framing. Even an aligned START can
+// look like escaped data if the previous frame ended halfway through an
+// escape. Follow the oldest candidate and up to three recent alternatives;
+// only a complete, validated telegram may displace the original.
 #[derive(Default)]
 struct Stream {
     recent: u64,
-    alignment: usize,
-    active: [bool; 4],
-    candidates: [Option<sml_kit::Decoder<Vec<u8>>>; 4],
+    active: usize,
+    candidates: Vec<sml_kit::Decoder<Vec<u8>>>,
 }
 
 impl Stream {
     fn push(&mut self, byte: u8, stats: &metrics::Source) -> Option<Vec<sml::Reading>> {
         const START: [u8; 8] = [27, 27, 27, 27, 1, 1, 1, 1];
         self.recent = (self.recent << 8) | u64::from(byte);
-        self.alignment = (self.alignment + 1) % 4;
-        for (index, slot) in self.candidates.iter_mut().enumerate() {
-            if !self.active[index] {
-                continue;
-            }
-            let Some(decoder) = slot else { continue };
-            match decoder.push(byte) {
-                Ok(None) => (),
+        let mut i = 0;
+        while i < self.active {
+            match self.candidates[i].push(byte) {
+                Ok(None) => {
+                    i += 1;
+                    continue;
+                }
                 Ok(Some(frame)) => {
-                    let rows = sml::readings(frame);
-                    if rows.is_some() {
-                        if self.active.iter().filter(|&&a| a).count() > 1 {
+                    if let Some(rows) = sml::readings(frame) {
+                        if rows.is_empty() {
+                            // A marker in an octet string can look like an empty
+                            // frame. Retire only that candidate, not its parent.
+                            self.candidates[i..self.active].rotate_left(1);
+                            self.active -= 1;
+                            continue;
+                        }
+                        if i != 0 {
                             stats.packet(true, false);
                         }
-                        self.active.fill(false);
+                        self.active = 0;
                         self.recent = 0;
-                        return rows;
+                        return Some(rows);
                     }
-                    self.active[index] = false;
-                    stats.packet(true, false);
                 }
-                Err(error) => {
-                    // UnexpectedStart has already synchronized to the new frame.
-                    self.active[index] = matches!(error, sml_kit::Error::UnexpectedStart);
-                    stats.packet(true, false);
-                }
+                Err(_) => (),
             }
+            // Errors in speculative candidates are not evidence of bad input.
+            // UnexpectedStart is handled by the same marker check below.
+            if i == 0 {
+                stats.packet(true, false);
+            }
+            self.candidates[i..self.active].rotate_left(1);
+            self.active -= 1;
         }
-        if self.recent == u64::from_be_bytes(START) && !self.active[self.alignment] {
-            let decoder = self.candidates[self.alignment]
-                .get_or_insert_with(|| sml_kit::Decoder::new(vec![0; sml::MAX_PACKET]));
+        if self.recent == u64::from_be_bytes(START) {
+            if self.active == 4 {
+                self.candidates[1..].rotate_left(1);
+                self.active -= 1;
+            }
+            if self.active == self.candidates.len() {
+                self.candidates
+                    .push(sml_kit::Decoder::new(vec![0; sml::MAX_PACKET]));
+            }
+            let decoder = &mut self.candidates[self.active];
             decoder.reset();
             decoder.push_slice(&START, |_| {});
-            self.active[self.alignment] = true;
+            self.active += 1;
         }
         None
     }
@@ -236,9 +247,6 @@ async fn read_frames(
             let Some(rows) = stream.push(byte, stats) else {
                 continue;
             };
-            if rows.is_empty() {
-                continue;
-            }
             let received_at = Instant::now();
             let timestamp = SystemTime::now();
             let measurements = rows

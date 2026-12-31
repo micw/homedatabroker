@@ -68,7 +68,7 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | `hdb_aggregation_unavailable_total` | Scheduled results omitted per aggregation source: `reason="missing"` for strict inputs, `reason="overflow"` for arithmetic limits. |
 | `hdb_source_connected` | 1 after a full MQTT SUBACK or a successful serial open, otherwise 0. |
 | `hdb_source_reconnects_total` | MQTT or serial attempts after the first. |
-| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT or serial session; `decode`, `expansion` or `projection` at most once per reason per affected publication or serial frame. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
+| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT or serial session; MQTT `decode`, `expansion` or `projection` at most once per reason per affected publication. Serial `decode` counts rejected framing or message candidates, not lost readings; `projection` counts over-limit batches. |
 | `hdb_output_connected` | MQTT outputs only: 1 after CONNACK until a session failure or shutdown. |
 | `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
