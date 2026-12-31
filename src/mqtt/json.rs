@@ -154,10 +154,14 @@ impl Fields {
         device_time(self.get(&selector.0)?, &TimeZone::system())
     }
 
-    pub(super) fn numbers(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(super) fn scalars(&self) -> impl Iterator<Item = (&str, &str)> {
         self.0
             .iter()
             .filter_map(|(key, value)| Some((key.as_str(), value.as_deref()?)))
+    }
+
+    pub(super) fn numbers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.scalars()
             .filter(|(_, value)| value.parse::<crate::measurement::Value>().is_ok())
     }
 }

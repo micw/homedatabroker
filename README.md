@@ -69,6 +69,22 @@ A direct field lookup is evaluated once per packet. To visit every numeric leaf 
 
 Optional `time: $(JSON:Time)` reads a date-time string from a flattened field. An explicit offset wins; local device time uses the system zone (set `TZ=Europe/Berlin` for these meters). Missing, invalid or unconfigured time uses packet reception time. [ADR 0008](docs/adr/0008-mqtt-json.md) covers numeric filtering, limits, arrays and DST. No JSONPath expressions or automatic epoch inference.
 
+### MQTT states as numeric readings
+
+Use `valueMap` on one RAW or JSON metric, or inside a `metrics` list entry. Quote the keys so other YAML tools preserve their spelling.
+
+```yaml
+- topics: [heating/boiler_data_dhw]
+  extract: JSON
+  metric: heating.parameter
+  valueMap: {"on": 1, "off": 0, "true": 1, "false": 0}
+  labels: {source: '$(TOPIC:2)', parameter: '$(KEY)'}
+```
+
+For `{"circ":"on","temp":51.2,"active":false,"mode":"comfort"}` this emits `circ=1`, `temp=51.2` and `active=0` as separate parameter series. Use `value: $(JSON:circ)` with a fixed `parameter: circ` label instead to select only that field. Use generic keys only for devices with a bounded set of parameter names.
+
+Exact lookup on the rendered value takes precedence over decimal parsing. If neither matches, skip that observation without a decode error. No default zero. In mapped JSON value templates `$(VALUE)` visits bounded non-null scalars (including text and booleans); even skipped candidates count toward the expansion limit. Without `valueMap` the original numeric rules apply. See [ADR 0015](docs/adr/0015-mqtt-value-map.md).
+
 ### Smart meters: binary and hexadecimal SML
 
 Use `extract: SML` for binary MQTT payloads or `SML_HEX` for a continuous hex string. The Java mapping works without a separate MQTT connection:

@@ -152,6 +152,49 @@ impl Config for Template {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct ValueMap(BTreeMap<String, Value>);
+
+impl Config for ValueMap {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        let hdb_config::yaml::Kind::Mapping(entries) = &c.node.kind else {
+            c.error(errors, "expected a mapping");
+            return None;
+        };
+        if !(1..=64).contains(&entries.len()) {
+            c.error(errors, "expected 1 to 64 valueMap entries");
+            return None;
+        }
+        let mut values = BTreeMap::new();
+        for (key, value) in entries {
+            // Map keys are data, not field names. Keep them out of diagnostics.
+            let key_at = c.child(key, c.path.clone());
+            let value_at = c.child(value, c.path.clone());
+            let key = key_at.scalar(errors);
+            let value = value_at.scalar(errors).and_then(|text| {
+                text.parse::<Value>()
+                    .map_err(|why| value_at.error(errors, why))
+                    .ok()
+            });
+            if let Some(key) = key {
+                if key.len() > MAX_FIELD {
+                    key_at.error(errors, "valueMap key exceeds 256 bytes");
+                } else if let Some(value) = value
+                    && values.insert(key.to_owned(), value).is_some()
+                {
+                    key_at.error(errors, "duplicate valueMap key");
+                }
+            }
+        }
+        (values.len() == entries.len()).then_some(Self(values))
+    }
+}
+
+fn translated(text: &str, map: Option<&ValueMap>) -> Option<Value> {
+    map.and_then(|m| m.0.get(text).cloned())
+        .or_else(|| text.parse().ok())
+}
+
 #[derive(Default, Clone)]
 pub(super) struct LabelTemplates(BTreeMap<Arc<str>, Template>);
 
@@ -267,10 +310,14 @@ impl MetricConfig {
         {
             at.name.error(errors, "empty MQTT metric");
         }
+        if self.value_map.is_some() && cfg.extract.is_sml() {
+            at.value_map
+                .error(errors, "valueMap requires extract: RAW or JSON");
+        }
         if self
             .value
             .literal(cfg.extract)
-            .is_some_and(|s| s.parse::<Value>().is_err())
+            .is_some_and(|s| translated(&s, self.value_map.as_ref()).is_none())
         {
             at.value.error(errors, "expected a finite MQTT value");
         }
@@ -286,13 +333,21 @@ impl MetricConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum JsonMode {
+    Direct,
+    Numbers,
+    Scalars,
+}
+
 pub(super) struct Metric {
     metric: Template,
     value: Template,
+    value_map: Option<ValueMap>,
     unit: Template,
     time: Option<json::TimeField>,
     labels: LabelTemplates,
-    iterate: bool,
+    json_mode: JsonMode,
 }
 
 impl Metric {
@@ -312,6 +367,7 @@ impl Metric {
         let mut metric = Self {
             metric: entry.name,
             value: entry.value,
+            value_map: entry.value_map,
             unit: entry.unit.or_else(|| cfg.unit.clone()).unwrap_or_else(|| {
                 if cfg.extract.is_sml() {
                     Template(Arc::new([Part::Unit]))
@@ -321,7 +377,7 @@ impl Metric {
             }),
             time: entry.time.or_else(|| cfg.time.clone()),
             labels: merged,
-            iterate: false,
+            json_mode: JsonMode::Direct,
         };
         let per_value = metric
             .parts()
@@ -330,7 +386,13 @@ impl Metric {
         let packet = metric
             .parts()
             .any(|p| matches!(p, Part::Field(_) | Part::Payload));
-        metric.iterate = per_value || !packet;
+        // Only a mapped value template consuming the leaf can translate text or
+        // booleans. A KEY in a name must not repeat a direct value for unrelated text.
+        if metric.value_map.is_some() && metric.value.0.iter().any(|p| matches!(p, Part::Value)) {
+            metric.json_mode = JsonMode::Scalars;
+        } else if per_value || !packet {
+            metric.json_mode = JsonMode::Numbers;
+        }
         metric
     }
 
@@ -354,12 +416,14 @@ impl Metric {
     ) -> Option<Measurement> {
         let value = match input.reading {
             Some(r) if self.value.is_bare_value() => r.value.clone(),
-            _ => self
-                .value
-                .render_checked(input, decode_error)?
-                .parse()
-                .inspect_err(|_| *decode_error = true)
-                .ok()?,
+            _ => {
+                let text = self.value.render_checked(input, decode_error)?;
+                let Some(value) = translated(&text, self.value_map.as_ref()) else {
+                    *decode_error |= self.value_map.is_none();
+                    return None;
+                };
+                value
+            }
         };
         let metric = self.metric.render(input)?;
         if metric.trim().is_empty() {
@@ -456,15 +520,20 @@ impl Mqtt {
         // Preflight every expansion before cloning keys or labels. A bad payload
         // in one format cannot suppress a valid direct mapping in another.
         let mut direct = 0;
-        let mut json_iterations = 0;
+        let mut numeric_iterations = 0;
+        let mut scalar_iterations = 0;
         let mut expanded = 0;
         for s in &mappings {
             match s.extract {
                 Extract::Raw if payload.is_some() => direct += s.metrics.len(),
                 Extract::Json if fields.is_some() => {
-                    let n = s.metrics.iter().filter(|m| m.iterate).count();
-                    json_iterations += n;
-                    direct += s.metrics.len() - n;
+                    for metric in &s.metrics {
+                        match metric.json_mode {
+                            JsonMode::Direct => direct += 1,
+                            JsonMode::Numbers => numeric_iterations += 1,
+                            JsonMode::Scalars => scalar_iterations += 1,
+                        }
+                    }
                 }
                 Extract::Sml => expanded += s.metrics.len() * binary.len(),
                 Extract::SmlHex => expanded += s.metrics.len() * hex.len(),
@@ -472,12 +541,18 @@ impl Mqtt {
             }
         }
         let mut numbers = Vec::new();
-        if json_iterations > 0
-            && let Some(fields) = &fields
-        {
-            numbers.extend(fields.numbers());
+        let mut scalars = Vec::new();
+        if let Some(fields) = &fields {
+            if numeric_iterations > 0 {
+                numbers.extend(fields.numbers());
+            }
+            if scalar_iterations > 0 {
+                scalars.extend(fields.scalars());
+            }
         }
-        let expand = direct + expanded + json_iterations * numbers.len() <= 512;
+        // Map lookup follows rendering, so even unmatched states cost a candidate.
+        expanded += numeric_iterations * numbers.len() + scalar_iterations * scalars.len();
+        let expand = direct + expanded <= 512;
         let mut measurements = Vec::new();
         for subscription in mappings {
             for metric in &subscription.metrics {
@@ -498,9 +573,16 @@ impl Mqtt {
                             });
                         }
                     }
-                    Extract::Json if !metric.iterate && fields.is_some() => emit(input),
+                    Extract::Json if metric.json_mode == JsonMode::Direct && fields.is_some() => {
+                        emit(input)
+                    }
                     Extract::Json if expand => {
-                        for &entry in &numbers {
+                        let rows = if metric.json_mode == JsonMode::Scalars {
+                            &scalars
+                        } else {
+                            &numbers
+                        };
+                        for &entry in rows {
                             emit(Input {
                                 entry: Some(entry),
                                 ..input

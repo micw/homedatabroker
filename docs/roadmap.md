@@ -13,6 +13,8 @@
 11. [Scheduled sums](adr/0013-scheduled-sums.md) with bounded input state, per-consumer expiry, exact decimal arithmetic and chained availability.
 12. [Latest-only MQTT publishing](adr/0014-mqtt-output.md) with one fresh pending value per topic and a separate QoS 0 session.
 
+13. [MQTT value mapping](adr/0015-mqtt-value-map.md) for RAW and JSON states with numeric fallback.
+
 ## Operational migration
 
 **Cutover gate.** Compare required series, labels, units, timestamps and published topics against isolated reference outputs. Confirm separately whether any other Java adapters are required. Obtain explicit approval, establish rollback and keep a single writer per production series or topic.

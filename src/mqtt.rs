@@ -14,7 +14,7 @@ pub use connection::run;
 pub(crate) use connection::run_observed;
 
 use hdb_config::{Config, Cursor, Errors, Fields, Record};
-use mapping::{LabelTemplates, Template};
+use mapping::{LabelTemplates, Template, ValueMap};
 use rumqttc::{QoS, SubscribeFilter, tokio_rustls::rustls::pki_types::ServerName};
 
 const MAX_TOPIC: usize = 1024;
@@ -108,6 +108,7 @@ struct SubscriptionConfig {
     time: Option<json::TimeField>,
     metric: Option<Template>,
     value: Option<Template>,
+    value_map: Option<ValueMap>,
     unit: Option<Template>,
     #[config(default = LabelTemplates::default())]
     labels: LabelTemplates,
@@ -118,6 +119,7 @@ struct MetricConfig {
     name: Template,
     #[config(default = Template::value())]
     value: Template,
+    value_map: Option<ValueMap>,
     time: Option<json::TimeField>,
     unit: Option<Template>,
     #[config(default = LabelTemplates::default())]
@@ -128,6 +130,7 @@ struct MetricConfig {
 struct Locations<'a> {
     name: Cursor<'a>,
     value: Cursor<'a>,
+    value_map: Cursor<'a>,
     labels: Cursor<'a>,
     unit: Cursor<'a>,
     time: Cursor<'a>,
@@ -138,6 +141,7 @@ impl<'a> Locations<'a> {
         Self {
             name: fields.location(name),
             value: fields.location("value"),
+            value_map: fields.location("valueMap"),
             labels: fields.location("labels"),
             unit: fields.location("unit"),
             time: fields.location("time"),
@@ -184,6 +188,11 @@ impl Config for Subscription {
                     .value
                     .error(errors, "put value on each metrics entry");
             }
+            if cfg.value_map.is_some() {
+                common
+                    .value_map
+                    .error(errors, "put valueMap on each metrics entry");
+            }
             if metrics.len() != items.len() {
                 return None;
             }
@@ -195,6 +204,7 @@ impl Config for Subscription {
             let entry = MetricConfig {
                 name,
                 value: cfg.value.clone().unwrap_or_else(Template::value),
+                value_map: cfg.value_map.clone(),
                 unit: None,
                 time: None,
                 labels: LabelTemplates::default(),

@@ -192,6 +192,74 @@ fn reject_invalid_fields_at_their_yaml_paths() {
 }
 
 #[test]
+fn value_map_limits_count_entries_and_utf8_bytes() {
+    let key = "é".repeat(128);
+    let mut entries = (1..64).map(|i| format!("k{i}: {i}")).collect::<Vec<_>>();
+    entries.push(format!("'{key}': 64"));
+    let mapping = |items: &str| format!("- topics: [meter]\n  metric: x\n  valueMap: {{{items}}}");
+    let c = config(&mapping(&entries.join(", ")));
+    let packet = Publish::new("meter", QoS::AtMostOnce, key.clone());
+    assert_eq!(
+        c.acquisition("s", &packet).unwrap().measurements[0].value,
+        Value::from(64_i64)
+    );
+    entries.push("extra: 65".into());
+    for items in [String::new(), entries.join(", "), format!("'{key}x': 1")] {
+        let errors = decode(&format!("mqttHost: mqtt\nsubscribe:\n{}", mapping(&items)))
+            .err()
+            .unwrap();
+        assert_eq!(errors[0].path, "sources[0].subscribe[0].valueMap");
+    }
+}
+
+#[test]
+fn value_map_diagnostics_mark_invalid_entries_without_echoing_data() {
+    let errors = decode(
+        r#"mqttHost: mqtt
+subscribe:
+- topics: [meter]
+  metrics:
+    - name: x
+      valueMap:
+        privateKey: privateValue
+        other: 1e1025
+    - name: y
+      valueMap:
+        privateKey: 0
+        privateKey: 1"#,
+    )
+    .err()
+    .unwrap();
+    for (line, index) in [(7, 0), (8, 0), (12, 1)] {
+        let path = format!("sources[0].subscribe[0].metrics[{index}].valueMap");
+        assert!(
+            errors.iter().any(|e| e.line == line && e.path == path),
+            "{errors:?}"
+        );
+    }
+    assert!(!format!("{errors:?}").contains("private"));
+}
+
+#[test]
+fn value_map_rejects_sml_and_subscription_defaults_for_lists() {
+    for (spec, field) in [
+        ("extract: SML\n  metric: x\n  valueMap: {ON: 1}", "valueMap"),
+        (
+            "extract: SML_HEX\n  metrics: [{name: x, valueMap: {ON: 1}}]",
+            "metrics[0].valueMap",
+        ),
+        ("metrics: [{name: x}]\n  valueMap: {ON: 1}", "valueMap"),
+    ] {
+        let errors = decode(&format!(
+            "mqttHost: mqtt\nsubscribe:\n- topics: [meter]\n  {spec}"
+        ))
+        .err()
+        .unwrap();
+        assert_eq!(errors[0].path, format!("sources[0].subscribe[0].{field}"));
+    }
+}
+
+#[test]
 fn reject_cross_extractor_placeholders_before_opening_a_socket() {
     for (extract, field) in [
         ("RAW", "$(SML:NAME)"),
@@ -273,6 +341,141 @@ fn raw_numeric_boundaries_and_errors() {
         c.acquisition("solar", &Publish::new("meter", QoS::AtMostOnce, [0xff]))
             .is_none()
     );
+}
+
+#[test]
+fn raw_value_map_matches_exact_text_before_decimal_fallback() {
+    let c = config(
+        "- topics: [meter]\n  metric: state\n  valueMap: {ON: 9007199254740993.0100, '1': -2, 'false': 0}",
+    );
+    let stats = crate::runtime::metrics::Source::default();
+    let parse = |text: &str| {
+        let packet = Publish::new("meter", QoS::AtMostOnce, text);
+        c.observed_acquisition("s", &packet, &stats)
+            .map(|batch| batch.measurements[0].value.to_string())
+    };
+    for (text, expected) in [
+        ("ON", "9007199254740993.0100"),
+        ("false", "0"),
+        ("1", "-2"),
+        ("1.0", "1.0"),
+        ("5e2", "500"),
+    ] {
+        assert_eq!(parse(text).as_deref(), Some(expected));
+    }
+    for text in ["on", " ON", "ON ", "unknown"] {
+        assert_eq!(parse(text), None);
+    }
+    assert_eq!(stats.decode_errors(), 0);
+}
+
+#[test]
+fn direct_json_value_maps_are_local_to_each_metric() {
+    let c = config(
+        r#"- topics: [meter]
+  extract: JSON
+  metrics:
+    - {name: ignored, value: '$(JSON:state)', valueMap: {OFF: 0}}
+    - {name: state, value: '$(JSON:state)', valueMap: {ON: 1}}
+    - {name: active, value: '$(JSON:active)', valueMap: {'true': 2, 'false': -1}}
+    - {name: code, value: '$(JSON:reading)', valueMap: {'7': 42}}
+    - {name: reading, value: '$(JSON:reading)'}"#,
+    );
+    let stats = crate::runtime::metrics::Source::default();
+    for (active, expected) in [(true, 2_i64), (false, -1)] {
+        let payload = format!(r#"{{"active":{active},"state":"ON","reading":7}}"#);
+        let packet = Publish::new("meter", QoS::AtMostOnce, payload);
+        let batch = c.observed_acquisition("s", &packet, &stats).unwrap();
+        let samples = batch.measurements;
+        assert_eq!(samples.len(), 4);
+        for (sample, (name, value)) in samples.iter().zip([
+            ("state", 1),
+            ("active", expected),
+            ("code", 42),
+            ("reading", 7),
+        ]) {
+            assert_eq!(sample.key.name.0, name);
+            assert_eq!(sample.value, Value::from(value));
+        }
+    }
+    assert_eq!(stats.decode_errors(), 0);
+    let bad = Publish::new(
+        "meter",
+        QoS::AtMostOnce,
+        r#"{"state":"ON","reading":"bad"}"#,
+    );
+    let samples = c
+        .observed_acquisition("s", &bad, &stats)
+        .unwrap()
+        .measurements;
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].key.name.0, "state");
+    assert_eq!(stats.decode_errors(), 1);
+}
+
+#[test]
+fn generic_json_value_map_includes_boolean_and_string_leaves_only_for_mapped_entries() {
+    let c = config(
+        r#"- topics: [meter]
+  extract: JSON
+  metrics:
+    - name: mapped.$(KEY)
+      value: $(VALUE)
+      valueMap: {'true': 1, 'false': 0, ON: 2, '7': -7, 'null': 8}
+    - name: plain.$(KEY)"#,
+    );
+    let stats = crate::runtime::metrics::Source::default();
+    let packet = Publish::new(
+        "meter",
+        QoS::AtMostOnce,
+        r#"{"z":7,"a":[true,false,"ON","on",null,"7","4",3]}"#,
+    );
+    let samples = c
+        .observed_acquisition("s", &packet, &stats)
+        .unwrap()
+        .measurements;
+    let expected = [
+        ("mapped.a.1", 1_i64),
+        ("mapped.a.2", 0),
+        ("mapped.a.3", 2),
+        ("mapped.a.6", -7),
+        ("mapped.a.7", 4),
+        ("mapped.a.8", 3),
+        ("mapped.z", -7),
+        ("plain.a.6", 7),
+        ("plain.a.7", 4),
+        ("plain.a.8", 3),
+        ("plain.z", 7),
+    ];
+    assert_eq!(samples.len(), expected.len());
+    for (sample, (name, value)) in samples.iter().zip(expected) {
+        assert_eq!(sample.key.name.0, name);
+        assert_eq!(sample.value, Value::from(value));
+    }
+    assert_eq!(stats.decode_errors(), 0);
+}
+
+#[test]
+fn value_map_charges_all_scalar_candidates_before_matching_rendered_text() {
+    let c = config(
+        r#"- topics: [meter]
+  extract: JSON
+  metrics:
+    - {name: first.$(KEY), value: 'prefix$(VALUE)', valueMap: {prefixON: 1}}
+    - {name: second.$(KEY), value: 'prefix$(VALUE)', valueMap: {prefixON: 2}}
+    - {name: numeric.$(KEY), value: '$(JSON:n)', valueMap: {'7': 3}}
+    - {name: direct, value: '$(JSON:n)'}"#,
+    );
+    // Two iterations over 255 scalars, one numeric-only iteration and one direct lookup.
+    for (unknown, expected) in [(253, vec![1_i64, 2, 3, 7]), (254, vec![7])] {
+        let payload = format!(r#"{{"n":7,"states":["ON"{}]}}"#, ",false".repeat(unknown));
+        let packet = Publish::new("meter", QoS::AtMostOnce, payload);
+        let samples = c.acquisition("s", &packet).unwrap().measurements;
+        assert_eq!(samples.len(), expected.len());
+        for (sample, value) in samples.iter().zip(expected) {
+            assert_eq!(sample.value, Value::from(value));
+        }
+    }
 }
 
 #[test]

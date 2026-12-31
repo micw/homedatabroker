@@ -217,6 +217,56 @@ class Solar(unittest.TestCase):
             samples[key] = float(value)
         return samples
 
+    def test_generic_heating_states_and_explicit_energy(self):
+        self.yaml.write_text(f"""sources:
+  - id: input
+    type: mqtt
+    mqttHost: {HOST}
+    mqttPort: {self.port}
+    subscribe:
+      - topics: [heating/boiler, heating/dhw]
+        extract: JSON
+        metric: heating.parameter
+        labels: {{source: '$(TOPIC:2)', parameter: '$(KEY)'}}
+        valueMap: {{"on": 1, "off": 0, "true": 1, "false": 0}}
+      - topics: [heating/dhw]
+        extract: JSON
+        metric: heating.energy
+        value: $(JSON:nrg)
+        labels: {{channel: water}}
+outputs:
+  - id: sink
+    type: openmetrics
+    url: http://{HOST}:{self.server.server_port}{MIRROR}
+    batch: {{flushInterval: 100ms}}
+    metrics:
+      - {{source: input.heating.parameter, name: heating_parameter_value}}
+      - {{source: input.heating.energy, name: energy}}
+""")
+        self.mosquitto()
+        self.app_log = self.root / 'app.log'
+        self.app = self.launch([str(Path(self.binary).resolve()), 'run', '--config', self.yaml,
+                                '--health-listen', f'{HOST}:{self.health}'], self.app_log)
+        self.until(lambda: 'heating/dhw (QoS 2)' in self.log.read_text(), 'DHW subscription')
+        self.publish('dhw', '{"nrg":12.50,"circ":"on","mode":"comfort","pump":false}', prefix='heating/')
+        self.publish('dhw', '{"circ":"off","pump":true,"nrg":null}', prefix='heating/')
+        self.publish('boiler', '{"temp":51.2}', prefix='heating/')
+        self.until(lambda: self.scrape()['hdb_output_measurements_total{output="0",result="accepted"}'] == 7,
+                   'all seven observations')
+        with self.server.lock:
+            lines = [line.rsplit(' ', 1)[0] for _, _, body in self.server.posts[MIRROR]
+                     for line in body.decode().splitlines()]
+        self.assertCountEqual(lines, [
+            'heating_parameter_value{parameter="nrg",source="dhw"} 12.50',
+            'heating_parameter_value{parameter="circ",source="dhw"} 1',
+            'heating_parameter_value{parameter="circ",source="dhw"} 0',
+            'heating_parameter_value{parameter="pump",source="dhw"} 0',
+            'heating_parameter_value{parameter="pump",source="dhw"} 1',
+            'heating_parameter_value{parameter="temp",source="boiler"} 51.2',
+            'energy{channel="water"} 12.50',
+        ])
+        self.assertEqual(self.scrape()['hdb_source_errors_total{source="0",reason="decode"}'], 0)
+
     def test_backpressure_and_recovery(self):
         # An absent broker at startup and a stalled collector must not gate probes.
         self.yaml.write_text(config(self.port, self.server.server_port).replace(
