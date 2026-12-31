@@ -56,6 +56,16 @@ struct Broker {
 }
 
 impl Broker {
+    // Normalize endpoint spellings offline. Do not resolve DNS during validation.
+    fn endpoint(&self) -> (String, u16) {
+        let host = self.mqtt_host.trim_end_matches('.');
+        let canonical = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.to_canonical().to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        };
+        (canonical, self.port())
+    }
+
     fn validate(&self) -> Result<(), &'static str> {
         ServerName::try_from(self.mqtt_host.as_str()).map_err(|_| "invalid mqttHost")?;
         if self

@@ -93,10 +93,7 @@ impl Publisher {
     }
 
     pub(crate) fn overlaps(&self, source: &super::Mqtt) -> bool {
-        self.broker
-            .mqtt_host
-            .eq_ignore_ascii_case(&source.broker.mqtt_host)
-            && self.broker.port() == source.broker.port()
+        self.broker.endpoint() == source.broker.endpoint()
             && self
                 .routes
                 .iter()

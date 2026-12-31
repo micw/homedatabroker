@@ -247,6 +247,20 @@ class Display(unittest.TestCase):
                 self.assertEqual(p.returncode, 1)
                 self.assertIn(b'matches a local subscription', p.stderr + p.stdout)
 
+    def test_same_endpoint_with_different_spellings(self):
+        base = config(self.port, self.push, '3s')
+        for left, right in [('::1', '0:0:0:0:0:0:0:1'), ('::ffff:7f00:1', '127.0.0.1'),
+                            ('broker.example.invalid.', 'BROKER.example.invalid')]:
+            with self.subTest(left=left, right=right):
+                f = self.root / 'overlap.yaml'
+                text = base.replace('[sensor/air]', '["$share/test/display/#"]')
+                text = text.replace(f'mqttHost: {HOST}', f'mqttHost: "{left}"', 1)
+                f.write_text(text.replace(f'mqttHost: {HOST}', f'mqttHost: "{right}"'))
+                p = subprocess.run([Path(self.binary).resolve(), 'validate', '--config', f],
+                                   cwd=self.root, capture_output=True, timeout=3)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn(b'matches a local subscription', p.stderr + p.stdout)
+
     def test_invalid_state_contracts(self):
         base = config(self.port, self.push, '3s')
         for old, new in [(STATUS, WIND), (WIND, 'display/+'), (WIND, TEMPS),

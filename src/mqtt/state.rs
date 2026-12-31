@@ -77,16 +77,6 @@ impl Record for Publisher {
     }
 }
 
-impl Broker {
-    fn same_endpoint(&self, other: &Self) -> bool {
-        self.port() == other.port()
-            && self
-                .mqtt_host
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(other.mqtt_host.trim_end_matches('.'))
-    }
-}
-
 pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
     let mut seen = HashSet::new();
     for output in &plan.outputs {
@@ -97,6 +87,7 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
             message,
             ..p.site.clone()
         };
+        let endpoint = p.broker.endpoint();
         for topic in p
             .messages
             .iter()
@@ -108,7 +99,7 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
                 let Source::Mqtt(m) = &s.config else {
                     return false;
                 };
-                p.broker.same_endpoint(&m.broker)
+                endpoint == m.broker.endpoint()
                     && m.subscribe
                         .iter()
                         .flat_map(|x| &x.topics)
@@ -123,15 +114,10 @@ pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
                 let Output::Mqtt(m) = &o.config else {
                     return false;
                 };
-                p.broker.same_endpoint(&m.broker)
+                endpoint == m.broker.endpoint()
                     && m.routes.iter().any(|r| r.name.as_deref() == Some(topic))
             });
-            let endpoint = p
-                .broker
-                .mqtt_host
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            if conflict || !seen.insert((endpoint, p.broker.port(), topic)) {
+            if conflict || !seen.insert((endpoint.clone(), topic)) {
                 return Err(error("duplicate MQTT output topic"));
             }
         }
