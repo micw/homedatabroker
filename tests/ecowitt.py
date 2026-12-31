@@ -106,6 +106,7 @@ class Ecowitt(unittest.TestCase):
         diagnostics = result.stdout + result.stderr
         self.sanitized(diagnostics)
         self.assertEqual(result.returncode, code, diagnostics)
+        return diagnostics
 
     def test_validate_offline_and_bind_failure(self):
         with socket.socket() as occupied:
@@ -154,6 +155,17 @@ class Ecowitt(unittest.TestCase):
                 ('source: roof.temp', 'source: roof.rainrate\n        labels: {unit: mm}')]:
             self.yaml.write_text(self.config.replace(original, replacement))
             self.check_exit('validate', 1)
+
+    def test_removed_inch_alias_is_rejected_on_every_output(self):
+        for kind in ['console', 'mqtt', 'openmetrics']:
+            with self.subTest(kind=kind):
+                extra = {'mqtt': '    mqttHost: 127.0.0.1\n', 'openmetrics': '    url: http://127.0.0.1/import\n'}.get(kind, '')
+                topic = ', topic: test/rain' if kind == 'mqtt' else ''
+                config = self.config.split('outputs:')[0] + f'outputs:\n  - id: sink\n    type: {kind}\n{extra}    metrics:\n      - {{source: garden.dailyrainin{topic}}}\n'
+                self.yaml.write_text(config)
+                self.assertIn('outputs[0].metrics[0]', self.check_exit('validate', 1))
+                self.yaml.write_text(config.replace('dailyrainin', 'dailyrain'))
+                self.check_exit('validate', 0)
 
     def test_different_units_on_shared_listener(self):
         self.config = self.config.replace('    path: /roof', '    path: /roof\n    unitSystem: imperial')

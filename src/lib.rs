@@ -134,6 +134,7 @@ struct Loader {
     bytes: u64,
     ids: HashSet<(String, String)>,
     push_routes: HashSet<(std::net::SocketAddr, String)>,
+    output_sites: Vec<Diagnostic>,
     plan: Plan,
     errors: Errors,
 }
@@ -144,7 +145,7 @@ pub fn load(file: &Path) -> Result<Plan, Vec<Diagnostic>> {
     loader.visit(file, None);
     let plan = loader.errors.finish(loader.plan)?;
     aggregation::Program::compile(&plan).map_err(|why| vec![why])?;
-    ecowitt::validate_routes(&plan).map_err(|why| vec![why])?;
+    ecowitt::validate_routes(&plan, &loader.output_sites).map_err(|why| vec![why])?;
     Ok(plan)
 }
 
@@ -262,6 +263,16 @@ impl Loader {
             } else if !self.ids.insert((section.into(), id.clone())) {
                 id_at.error(errors, "duplicate component id");
             }
+        }
+        if section == "outputs" {
+            let at = fields.location("metrics");
+            self.output_sites.push(Diagnostic {
+                file: at.file.into(),
+                line: at.node.line,
+                column: at.node.column,
+                path: at.path,
+                message: "invalid output mapping",
+            });
         }
         match (section, kind.as_deref()) {
             ("sources", Some("ecowitt")) => {

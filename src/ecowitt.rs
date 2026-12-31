@@ -37,7 +37,6 @@ pub struct Ecowitt {
     pub(crate) listen: SocketAddr,
     pub(crate) path: String,
     stations: Vec<Station>,
-    site: Diagnostic,
 }
 struct Passkey([u8; 256]);
 impl Passkey {
@@ -89,7 +88,6 @@ impl Record for Ecowitt {
                 })
             });
         let units = f.read_or("unitSystem", errors, || UnitSystem::Metric);
-        let single_at = f.location("passkey");
         let at = f.location("stations");
         let single = f.read::<Option<Passkey>>("passkey", errors);
         let list = f.take("stations");
@@ -146,31 +144,18 @@ impl Record for Ecowitt {
                 return None;
             }
         };
-        let at = if stations[0].labels.is_empty() {
-            single_at
-        } else {
-            at
-        };
-        let site = Diagnostic {
-            file: at.file.into(),
-            line: at.node.line,
-            column: at.node.column,
-            path: at.path,
-            message: "output mapping loses Ecowitt station identity",
-        };
         Some(Self {
             units: units?,
             listen: listen?,
             path: path?,
             stations,
-            site,
         })
     }
 }
 
 // Station labels must survive projection, including on one-station routes.
 // A console line or a static MQTT topic cannot distinguish multiple stations.
-pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
+pub(crate) fn validate_routes(plan: &Plan, sites: &[Diagnostic]) -> Result<(), Diagnostic> {
     let stations: BTreeMap<_, _> = plan
         .sources
         .iter()
@@ -182,29 +167,39 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
     if stations.is_empty() {
         return Ok(());
     }
-    let check_plain = |id: &str| {
-        if let Some(eco) = stations.get(id)
-            && eco.stations.len() > 1
-        {
-            return Err(eco.site.clone());
-        }
-        Ok(())
-    };
+    const UNKNOWN: &str = "unknown Ecowitt measurement; use normalized names without wire suffixes";
+    const IDENTITY: &str = "output mapping loses Ecowitt station identity";
     // A second output ID is not a second database. Treat the same normalized
     // URL as one namespace even if the configured credentials differ.
     let mut destinations = BTreeMap::new();
     let mut rules = 0;
-    for out in &plan.outputs {
+    for (out, site) in plan.outputs.iter().zip(sites) {
+        let error = |index: usize, message: &'static str| Diagnostic {
+            path: format!("{}[{index}]", site.path),
+            message,
+            ..site.clone()
+        };
+        let check_plain = |index: usize, id: &str, name: &str| {
+            if let Some(eco) = stations.get(id) {
+                if eco.stations.len() > 1 {
+                    return Err(error(index, IDENTITY));
+                }
+                if eco.units.unit(name).is_none() {
+                    return Err(error(index, UNKNOWN));
+                }
+            }
+            Ok(())
+        };
         match &out.config {
             Output::Mqtt(m) => {
-                for r in &m.routes {
-                    check_plain(r.source_id())?;
+                for (i, r) in m.routes.iter().enumerate() {
+                    check_plain(i, r.source_id(), r.metric_name())?;
                 }
             }
             Output::Console(c) => {
-                for r in &c.metrics {
-                    if let Some((id, _)) = r.source.split_once('.') {
-                        check_plain(id)?;
+                for (i, r) in c.metrics.iter().enumerate() {
+                    if let Some((id, name)) = r.source.split_once('.') {
+                        check_plain(i, id, name)?;
                     }
                 }
             }
@@ -212,27 +207,24 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
                 let seen = destinations
                     .entry(http.destination())
                     .or_insert_with(HashSet::new);
-                for r in &http.metrics {
+                for (i, r) in http.metrics.iter().enumerate() {
                     let Some(eco) = stations.get(r.source_id()) else {
                         continue;
                     };
                     rules += 1;
                     if rules > 512 || r.labels.len() > 16 {
-                        return Err(Diagnostic {
-                            message: "Ecowitt output exceeds rule or label limit",
-                            ..eco.site.clone()
-                        });
+                        return Err(error(i, "Ecowitt output exceeds rule or label limit"));
                     }
-                    let unit = eco.units.unit(r.metric_name()).ok_or_else(|| Diagnostic {
-                        message: "unknown Ecowitt measurement; use normalized names without wire suffixes",
-                        ..eco.site.clone()
-                    })?;
+                    let unit = eco
+                        .units
+                        .unit(r.metric_name())
+                        .ok_or_else(|| error(i, UNKNOWN))?;
                     let name = r.name.as_deref().unwrap_or_else(|| r.metric_name());
                     for station in &eco.stations {
                         if (!r.inherit_labels && !station.labels.is_empty())
                             || station.labels.keys().any(|k| r.labels.contains_key(k))
                         {
-                            return Err(eco.site.clone());
+                            return Err(error(i, IDENTITY));
                         }
                         if station
                             .labels
@@ -240,10 +232,7 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
                             .or_else(|| r.labels.get("unit"))
                             .is_some_and(|label| label != unit)
                         {
-                            return Err(Diagnostic {
-                                message: "Ecowitt unit label conflicts with unitSystem",
-                                ..eco.site.clone()
-                            });
+                            return Err(error(i, "Ecowitt unit label conflicts with unitSystem"));
                         }
                         // Match the HTTP encoder: blank labels are not on the wire.
                         let labels: BTreeMap<_, _> = station
@@ -253,10 +242,7 @@ pub(crate) fn validate_routes(plan: &Plan) -> Result<(), Diagnostic> {
                             .filter(|(k, v)| !crate::java_blank(k) && !crate::java_blank(v))
                             .collect();
                         if !seen.insert((name, labels)) {
-                            return Err(Diagnostic {
-                                message: "duplicate Ecowitt output series",
-                                ..eco.site.clone()
-                            });
+                            return Err(error(i, "duplicate Ecowitt output series"));
                         }
                     }
                 }
