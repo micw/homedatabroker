@@ -467,7 +467,7 @@ pub(super) fn matches(filter: &str, levels: &[&str]) -> bool {
 
 impl Mqtt {
     #[cfg(test)]
-    pub(super) fn acquisition(&self, source: &str, publish: &Publish) -> Option<MeasurementBatch> {
+    pub(crate) fn acquisition(&self, source: &str, publish: &Publish) -> Option<MeasurementBatch> {
         self.observed_acquisition(source, publish, &Source::default())
     }
 

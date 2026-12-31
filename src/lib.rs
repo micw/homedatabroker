@@ -7,6 +7,9 @@ pub mod modbus;
 pub mod mqtt;
 pub mod routing;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+pub mod serial;
+mod sml;
 mod value;
 
 /// Apache StringUtils.isBlank uses Java Character.isWhitespace, not Unicode White_Space.
@@ -80,6 +83,8 @@ pub enum Source {
     Dummy(Dummy),
     Mqtt(mqtt::Mqtt),
     Modbus(modbus::Modbus),
+    #[cfg(target_os = "linux")]
+    Serial(serial::Serial),
 }
 
 pub struct Component<T> {
@@ -283,6 +288,19 @@ impl Loader {
                     self.plan.sources.push(Component {
                         id,
                         config: Source::Modbus(config),
+                    });
+                }
+            }
+            #[cfg(target_os = "linux")]
+            ("sources", Some("sml-serial")) => {
+                let at = fields.location("connection");
+                if let (Some(id), Some(config)) =
+                    (id, serial::Serial::decode_fields(fields, errors))
+                {
+                    if self.plan.sources.iter().any(|s| matches!(&s.config,Source::Serial(other) if other.port()==config.port())) {at.error(errors,"duplicate serial port");}
+                    self.plan.sources.push(Component {
+                        id,
+                        config: Source::Serial(config),
                     });
                 }
             }

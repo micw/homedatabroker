@@ -46,6 +46,7 @@ jobs:
           /usr/bin/python3 tests/chart.py
           /usr/bin/python3 tests/solar.py
           /usr/bin/python3 -B tests/sml.py
+          /usr/bin/python3 -B tests/serial.py
           /usr/bin/python3 -B tests/modbus.py
           /usr/bin/python3 -B tests/aggregation.py
           /usr/bin/python3 -B tests/publish.py

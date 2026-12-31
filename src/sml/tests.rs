@@ -73,7 +73,7 @@ fn signed_power_exact_counter_and_obis_fallback_in_wire_order() {
 #[test]
 fn subscription_defaults_preserve_units_order_and_binary_data() {
     use rumqttc::{Publish, QoS};
-    let source = super::super::tests::config(
+    let source = crate::mqtt::tests::config(
         r#"- topics: [meter/+]
   extract: SML
   metrics:
@@ -113,7 +113,7 @@ fn fanout_limit_keeps_direct_siblings_and_never_partially_expands() {
         .map(|b| format!("{b:02x}"))
         .collect();
     let publish = Publish::new("meter", QoS::AtMostOnce, hex);
-    let source = super::super::tests::config(&mapping.repeat(2));
+    let source = crate::mqtt::tests::config(&mapping.repeat(2));
     assert_eq!(
         source
             .acquisition("mqtt", &publish)
@@ -122,7 +122,7 @@ fn fanout_limit_keeps_direct_siblings_and_never_partially_expands() {
             .len(),
         512
     );
-    let mixed = super::super::tests::config(
+    let mixed = crate::mqtt::tests::config(
         &(mapping.repeat(2) + "- topics: [meter]\n  metric: alive\n  value: 1"),
     );
     for packet in [publish, Publish::new("meter", QoS::AtMostOnce, "not hex")] {
@@ -143,7 +143,7 @@ fn negative_scalers_preserve_integral_measurements_without_changing_label_text()
     ]));
     let hex: String = wire.iter().map(|b| format!("{b:02x}")).collect();
     for (extract, data) in [("SML", wire), ("SML_HEX", hex.into_bytes())] {
-        let c = super::super::tests::config(&format!(
+        let c = crate::mqtt::tests::config(&format!(
             "- topics: [meter]\n  extract: {extract}\n  metric: $(SML:NAME)\n  labels: {{text: '$(VALUE)'}}"
         ));
         let entries = c
@@ -162,7 +162,7 @@ fn negative_scalers_preserve_integral_measurements_without_changing_label_text()
 fn a_coincident_literal_or_topic_is_not_a_scaled_reading() {
     use crate::measurement::Value;
     use rumqttc::{Publish, QoS};
-    let source = super::super::tests::config(
+    let source = crate::mqtt::tests::config(
         r#"- topics: [meter/+]
   extract: SML
   metrics:

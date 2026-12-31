@@ -6,9 +6,9 @@ pub(crate) mod latest;
 mod publish;
 pub use publish::Publisher;
 mod mapping;
-mod sml;
+use crate::sml;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use connection::run;
 pub(crate) use connection::run_observed;
@@ -19,7 +19,7 @@ use rumqttc::{QoS, SubscribeFilter, tokio_rustls::rustls::pki_types::ServerName}
 
 const MAX_TOPIC: usize = 1024;
 const MAX_FIELD: usize = 256;
-const MAX_PACKET: usize = 64 * 1024;
+const MAX_PACKET: usize = sml::MAX_PACKET;
 
 pub struct Mqtt {
     broker: Broker,

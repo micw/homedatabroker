@@ -133,7 +133,7 @@ fn decode(text: &str) -> Result<Mqtt, Vec<hdb_config::Diagnostic>> {
     errors.finish(config).map(Option::unwrap)
 }
 
-pub(super) fn config(mappings: &str) -> Mqtt {
+pub(crate) fn config(mappings: &str) -> Mqtt {
     let config = decode(&format!("mqttHost: 127.0.0.1\nsubscribe:\n{mappings}")).unwrap();
     config.validate().unwrap();
     config

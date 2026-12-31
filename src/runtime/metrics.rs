@@ -93,6 +93,18 @@ pub(super) enum Kind {
     Dummy,
     Mqtt,
     Modbus,
+    #[cfg(target_os = "linux")]
+    Serial,
+}
+impl Kind {
+    fn connected_source(self) -> bool {
+        match self {
+            Self::Mqtt => true,
+            #[cfg(target_os = "linux")]
+            Self::Serial => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -156,10 +168,10 @@ impl Metrics {
             &mut text,
             "hdb_source_connected",
             "gauge",
-            "MQTT session with all subscriptions acknowledged.",
+            "MQTT subscriptions acknowledged or serial port open.",
         );
         for (i, (kind, c)) in sources.iter().enumerate() {
-            if *kind == Kind::Mqtt {
+            if kind.connected_source() {
                 let _ = writeln!(
                     text,
                     "hdb_source_connected{{source=\"{i}\"}} {}",
@@ -171,10 +183,10 @@ impl Metrics {
             &mut text,
             "hdb_source_reconnects_total",
             "counter",
-            "MQTT connection attempts after the first.",
+            "MQTT or serial connection attempts after the first.",
         );
         for (i, (kind, c)) in sources.iter().enumerate() {
-            if *kind == Kind::Mqtt {
+            if kind.connected_source() {
                 let _ = writeln!(
                     text,
                     "hdb_source_reconnects_total{{source=\"{i}\"}} {}",
@@ -186,7 +198,7 @@ impl Metrics {
             &mut text,
             "hdb_source_errors_total",
             "counter",
-            "Failed Modbus polls, MQTT sessions or affected publications per reason.",
+            "Failed polls, sessions or affected acquisitions per reason.",
         );
         for (i, (kind, c)) in sources.iter().enumerate() {
             if *kind == Kind::Modbus {
@@ -196,7 +208,7 @@ impl Metrics {
                     c.polls_failed
                 );
             }
-            if *kind != Kind::Mqtt {
+            if !kind.connected_source() {
                 continue;
             }
             for (reason, n) in [

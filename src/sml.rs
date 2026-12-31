@@ -1,4 +1,5 @@
-use super::MAX_PACKET;
+//! Shared SML transport, OBIS aliases, scaling and units.
+pub(crate) const MAX_PACKET: usize = 64 * 1024;
 use crate::measurement::Value;
 use sml_kit::{Body, Decoder, Messages, ParseOptions, Unit};
 
@@ -48,7 +49,7 @@ fn unhex(payload: &[u8]) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn readings(frame: &[u8]) -> Option<Vec<Reading>> {
+pub(crate) fn readings(frame: &[u8]) -> Option<Vec<Reading>> {
     // Some meters omit the time choice tag. Keep strict CRCs and the wire sign.
     let options = ParseOptions {
         bare_time: true,

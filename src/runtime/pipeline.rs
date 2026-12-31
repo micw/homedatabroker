@@ -126,6 +126,8 @@ pub async fn run_with_probes(
     let mut telemetry = metrics::Metrics::default();
     let mut generators = Vec::new();
     let mut brokers = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut ports = Vec::new();
     let mut groups = crate::modbus::Groups::default();
     for crate::Component { id, config } in plan.sources {
         match config {
@@ -139,6 +141,11 @@ pub async fn run_with_probes(
             crate::Source::Modbus(config) => {
                 groups.add(id, config, telemetry.source(metrics::Kind::Modbus))
             }
+            #[cfg(target_os = "linux")]
+            crate::Source::Serial(config) => ports.push((
+                crate::Component { id, config },
+                telemetry.source(metrics::Kind::Serial),
+            )),
             crate::Source::Mqtt(config) => brokers.push((
                 crate::Component { id, config },
                 telemetry.source(metrics::Kind::Mqtt),
@@ -204,6 +211,15 @@ pub async fn run_with_probes(
     }
     for (generator, source_stats) in generators {
         tasks.source(|worker| produce(worker, generator, source_stats, ingress.clone()));
+    }
+    #[cfg(target_os = "linux")]
+    for (source, stats) in ports {
+        let sink = ingress.clone();
+        tasks.source(|worker| {
+            crate::serial::run(source, worker, stats.clone(), move |batch| {
+                sink.receive(&batch, &stats)
+            })
+        });
     }
     for (source, source_stats) in brokers {
         let sink = ingress.clone();

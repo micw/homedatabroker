@@ -317,3 +317,26 @@ fn rejects_invalid_structure_and_present_but_empty_values() {
         validate(yaml, &[], 1);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn serial_sml_validates_without_opening_a_device() {
+    let source = "sources:\n- id: meter\n  type: sml-serial\n  connection: {port: /missing/secret-token, baud: 9600}";
+    validate(source, &[], 0);
+    validate(&source.replace(", baud: 9600", ""), &[], 0);
+    for (before, after, field) in [
+        ("9600", "0", "baud"),
+        ("9600", "4000001", "baud"),
+        ("/missing/secret-token", "secret-token", "port"),
+    ] {
+        let errors = validate(&source.replace(before, after), &[], 1);
+        assert!(
+            errors.contains(&format!(".connection.{field}:")),
+            "{errors}"
+        );
+    }
+    let duplicate = format!(
+        "{source}\n- id: second\n  type: sml-serial\n  connection: {{port: /missing/secret-token, baud: 19200}}"
+    );
+    assert!(validate(&duplicate, &[], 1).contains("duplicate serial port"));
+}
