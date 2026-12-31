@@ -134,7 +134,7 @@ struct Loader {
     bytes: u64,
     ids: HashSet<(String, String)>,
     push_routes: HashSet<(std::net::SocketAddr, String)>,
-    output_sites: Vec<Diagnostic>,
+    output_sites: Vec<Vec<Diagnostic>>,
     plan: Plan,
     errors: Errors,
 }
@@ -266,13 +266,21 @@ impl Loader {
         }
         if section == "outputs" {
             let at = fields.location("metrics");
-            self.output_sites.push(Diagnostic {
-                file: at.file.into(),
-                line: at.node.line,
-                column: at.node.column,
-                path: at.path,
-                message: "invalid output mapping",
-            });
+            if let Kind::Sequence(items) = &at.node.kind {
+                self.output_sites.push(
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| Diagnostic {
+                            file: at.file.into(),
+                            line: item.line,
+                            column: item.column,
+                            path: format!("{}[{index}]", at.path),
+                            message: "invalid output mapping",
+                        })
+                        .collect(),
+                );
+            }
         }
         match (section, kind.as_deref()) {
             ("sources", Some("ecowitt")) => {

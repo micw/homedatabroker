@@ -156,6 +156,12 @@ class Ecowitt(unittest.TestCase):
             self.yaml.write_text(self.config.replace(original, replacement))
             self.check_exit('validate', 1)
 
+    def test_inconsistent_units_point_to_the_affected_rule(self):
+        text = self.config.replace('source: roof.temp', 'source: roof.temp\n        labels: {unit: mm}')
+        line = text[:text.index('source: roof.temp')].count('\n') + 1
+        self.yaml.write_text(text)
+        self.assertIn(f':{line}:9: outputs[0].metrics[2]', self.check_exit('validate', 1))
+
     def test_removed_inch_alias_is_rejected_on_every_output(self):
         for kind in ['console', 'mqtt', 'openmetrics']:
             with self.subTest(kind=kind):

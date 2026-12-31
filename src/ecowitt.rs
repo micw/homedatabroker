@@ -155,7 +155,7 @@ impl Record for Ecowitt {
 
 // Station labels must survive projection, including on one-station routes.
 // A console line or a static MQTT topic cannot distinguish multiple stations.
-pub(crate) fn validate_routes(plan: &Plan, sites: &[Diagnostic]) -> Result<(), Diagnostic> {
+pub(crate) fn validate_routes(plan: &Plan, sites: &[Vec<Diagnostic>]) -> Result<(), Diagnostic> {
     let stations: BTreeMap<_, _> = plan
         .sources
         .iter()
@@ -175,9 +175,8 @@ pub(crate) fn validate_routes(plan: &Plan, sites: &[Diagnostic]) -> Result<(), D
     let mut rules = 0;
     for (out, site) in plan.outputs.iter().zip(sites) {
         let error = |index: usize, message: &'static str| Diagnostic {
-            path: format!("{}[{index}]", site.path),
             message,
-            ..site.clone()
+            ..site[index].clone()
         };
         let check_plain = |index: usize, id: &str, name: &str| {
             if let Some(eco) = stations.get(id) {
