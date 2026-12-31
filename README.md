@@ -4,9 +4,9 @@ HomeDataBroker collects measurements from meters and home automation devices, co
 
 ## Why Rust? About 98.6% less memory in one installation
 
-In our home installation, the Java broker averaged **177.64 MiB** of container working set. Its Rust replacement averaged **2.55 MiB**, including the MQTT bridge workload previously handled by a separate process. The previous pair together averaged 179.83 MiB. These are production observations, not a controlled benchmark or a memory limit recommendation.
+In my home installation, the Java broker averaged **177.64 MiB** of container working set. Its Rust replacement averaged **2.55 MiB**, including the MQTT bridge workload previously handled by a separate process. The previous pair together averaged 179.83 MiB. These are production observations, not a controlled benchmark or a memory limit recommendation.
 
-We compared 60 samples of `container_memory_working_set_bytes` per container at 30-second intervals in separate 30-minute windows on December 31, 2026. The Rust measurement was taken on the pre-release state-mapping build without a serial reader. Device activity, configuration, buffered output and uptime affect memory use. We did not measure a corresponding reduction in CPU use.
+I compared 60 samples of `container_memory_working_set_bytes` per container at 30-second intervals in separate 30-minute windows on December 31, 2026. The Rust measurement was taken on the pre-release state-mapping build without a serial reader. Device activity, configuration, buffered output and uptime affect memory use. I measured memory use, not CPU savings.
 
 ## Upgrading from Java
 
@@ -20,7 +20,7 @@ We compared 60 samples of `container_memory_working_set_bytes` per container at 
 | Victron | Standard Modbus and MQTT where applicable | No `victron-dbus`, `victron-dbus-gridmeter` or `victron-mqtt-gridmeter` adapters. Plain MQTT is not a drop-in replacement for their protocol. |
 | Web | Optional health probes, `/healthcheck` and operational `/metrics` | No Java web UI, `/metrics/sources` or `/rest/metrics/sources`. Operational metrics are not sensor readings. |
 
-**Missing a feature?** We are happy to add new functionality and port older Java features where there is demand. [Open an issue](https://github.com/micw/homedatabroker/issues/new) describing your use case, device and firmware, expected output and a sanitized example. Please omit credentials, device IDs and raw meter captures.
+**Missing a feature?** I'm happy to add new features or port features from the Java version if you need them. [Open an issue](https://github.com/micw/homedatabroker/issues/new) describing your use case, device and firmware, expected output and a sanitized example. Please omit credentials, device IDs and raw meter captures.
 
 Validate a private copy of your configuration first. Compare outputs in isolation and stop the old writer before starting its replacement. See the [cutover guide](docs/development/cutover.md), [Java reference](https://github.com/micw/homedatabroker/tree/3ad894482670010d761ce59085c2ddd6fc4edebf) and [roadmap](docs/roadmap.md).
 
@@ -150,7 +150,7 @@ sources:
 
 Set an absolute device path, preferably a stable symlink. The port uses raw 8N1 with no flow control; `baud` defaults to 9600. The broker reads only, without wake-up commands or protocol negotiation. Grant the service account access to just this device. Containers need the device passed through and appropriate group permissions; the Helm chart does not expose host devices by default.
 
-Each valid telegram emits the same names, decimal values and units as the MQTT decoder, without a metric prefix or labels. Route `meter.powerTotal` or `meter.energyImportTotal` directly. Both CRCs must pass. Bad frames are discarded; the source retries disconnected devices once a second. A connected but silent port is not proof of fresh data. See [ADR 0016](docs/adr/0016-serial-sml.md).
+Each valid telegram emits the same names, decimal values and units as the MQTT decoder, without a metric prefix or labels. Route `meter.powerTotal` or `meter.energyImportTotal` directly. Both CRCs must pass. After a broken transmission, the first complete, valid frame with readings wins, even if it is embedded in an unfinished frame. The source retries disconnected devices once a second. A connected but silent port is not proof of fresh data. See [ADR 0016](docs/adr/0016-serial-sml.md).
 
 ## Modbus TCP and UDP input
 

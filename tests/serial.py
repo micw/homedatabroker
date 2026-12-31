@@ -154,6 +154,29 @@ class Serial(unittest.TestCase):
         self.assertIn(f'{DECODE} 0', self.get('/metrics'))
         self.shutdown()
 
+    def test_first_complete_nonempty_frame_wins(self):
+        writer, slave = self.pair()
+        self.port.symlink_to(os.ttyname(slave))
+        self.start()
+        self.check_open(slave)
+        # SER-NEST: a complete telegram embedded in an unaligned octet string.
+        inner = frame(readings(999))
+        self.assertEqual(len(inner), 112)  # two-byte TL below encodes 115 bytes
+        body = readings(111)[:-4].replace(b'\x0bfake-meter', b'\x87\x03X' + inner)
+        message = body + b'\x63' + crc(body) + b'\x00'
+        pad = -len(message) % 4
+        data = b'\x1b' * 4 + b'\x01' * 4 + message + bytes(pad) + b'\x1b' * 4 + bytes([26, pad])
+        wire = data + crc(data)
+        split = wire.index(inner) + len(inner)
+        writer.write(wire[:split])
+        self.until(lambda: 'meter.powerTotal = 99.9 WATT' in self.console.read_text(), 'inner frame')
+        writer.write(wire[split:] + frame(readings(222)))
+        self.until(lambda: 'meter.powerTotal = 22.2 WATT' in self.console.read_text(), 'next frame')
+        self.shutdown()
+        powers = [line.split(' = ')[1] for line in self.console.read_text().splitlines()
+                  if 'meter.powerTotal' in line]
+        self.assertEqual(powers, ['99.9 WATT', '22.2 WATT'])
+
     def test_stream_and_reconnect(self):
         self.start()
         self.connected(0)
