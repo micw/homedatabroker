@@ -15,6 +15,8 @@
 13. [MQTT value mapping](adr/0015-mqtt-value-map.md) for RAW and JSON states with numeric fallback.
 14. [Linux serial SML](adr/0016-serial-sml.md) and the v2.0 migration guide.
 
+15. [Ecowitt HTTP input](adr/0017-ecowitt.md) with shared listeners, multiple stations per endpoint and metric conversion.
+
 ## Potential ports after v2.0
 
 Direct Tibber Pulse IR support should address both firmware generations. Test binary SML from the [legacy reader](https://github.com/micw/tibber-pulse-reader) via `/data.json` and the [newer `/node_data.json` path](https://github.com/tomquist/AstraMeter/issues/685) with the selected node ID. For the [WebSocket transport](https://github.com/micw/tibber-pulse-reader/issues/26), verify local token authentication, `/ws?kind=raw`, node selection, fragmentation, no-data timeouts and reconnection. Do not assume one firmware's handshake works on all versions, silently fall back to weaker authentication or send credentials to a different host. No direct bridge support is claimed in v2.0. Native Victron adapters remain deferred.

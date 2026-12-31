@@ -201,6 +201,55 @@ outputs:
         print('Socket samples at device time verified:', len(device))
 
 
+def weather(directory, broker, vm):
+    """Exercise both Ecowitt migration examples with synthetic station reports."""
+    import yaml
+
+    fields = dict(tempf=68, tempinf=59, humidity=42, humidityin=50, baromrelin=29.92,
+                  baromabsin=30, windspeedmph=10, windgustmph=12, maxdailygust=14,
+                  winddir=90, rainratein=1, solarradiation=432, uv=2, wh65batt=0)
+    for suffix in ['event', 'hourly', 'daily', 'weekly', 'monthly', 'yearly', 'total']:
+        fields[suffix + 'rainin'] = 1
+    for fixture, stations, count in [('ecowitt', ['station'], 11), ('ecowitt-multi', ['east', 'west'], 20)]:
+        spec = yaml.safe_load((Path(__file__).parent / 'fixtures' / (fixture + '.yaml')).read_text())
+        push = port()
+        spec['sources'][0]['listen'] = f'{HOST}:{push}'
+        spec['outputs'][0]['url'] = f'http://{HOST}:{vm}{IMPORT}'
+        config = directory / 'weather.yaml'
+        config.write_text(yaml.safe_dump(spec))
+        start = int(time.time()) - 1
+        with running(directory, broker, 'run', '--config', config) as child:
+            for i, station in enumerate(stations):
+                def send():
+                    conn = HTTPConnection(HOST, push, timeout=3)
+                    try:
+                        body = urlencode(dict(fields, PASSKEY='synthetic-' + station, tempf=68 + i * 9))
+                        conn.request('POST', '/data/report/', body,
+                                     {'Content-Type': 'application/x-www-form-urlencoded'})
+                        response = conn.getresponse()
+                        if response.status != 204:
+                            raise AssertionError(response.status)
+                        return True
+                    finally:
+                        conn.close()
+                wait_for(send, child)
+        rows = list(samples(vm, start, int(time.time()) + 1))
+        for i, station in enumerate(stations):
+            sensor = 'home' if station == 'station' else station
+            data = [(m, value) for m, _, value in rows if m.get('sensor') == sensor]
+            if len(data) != count or len({tuple(sorted(m.items())) for m, _ in data}) != count:
+                raise AssertionError((sensor, data))
+            for name, labels, expected in [
+                    ('temperature', {'type': 'outside'} if sensor == 'home' else {'loc': 'out'}, 20 + i * 5),
+                    ('rain', {'period': 'day'} if sensor == 'home' else {'time': 'day'}, 25.4 if sensor == 'home' else 1),
+                    ('wind_speed', {'period' if sensor == 'home' else 'time': 'instant'}, 16.09344)]:
+                if (dict(labels, __name__=name, sensor=sensor,
+                         **({'unit': {'temperature': '°C', 'rain': 'mm', 'wind_speed': 'km/h'}[name]}
+                            if sensor == 'home' else {})), expected) not in data:
+                    raise AssertionError((name, sensor, expected, data))
+            print('Ecowitt series verified:', sensor, count)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('victoria', type=Path)
@@ -219,6 +268,7 @@ def main():
         fixed_import(vm)
         if args.broker:
             bridge(Path(tmp), args.broker.resolve(), vm)
+            weather(Path(tmp), args.broker.resolve(), vm)
         counter = 'vm_rows_invalid_total{type="prometheus"} 0'
         if counter not in request(vm, '/metrics').splitlines():
             raise AssertionError(f'expected {counter}')

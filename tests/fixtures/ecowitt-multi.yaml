@@ -1,0 +1,36 @@
+# Synthetic ecowitt2openmetrics-style installation. Keep old rain series in inches.
+sources:
+  - id: weather
+    type: ecowitt
+    listen: 127.0.0.1:8081
+    path: /data/report/
+    stations:
+      - passkey: synthetic-east
+        labels: {sensor: east}
+      - passkey: synthetic-west
+        labels: {sensor: west}
+outputs:
+  - id: history
+    type: openmetrics
+    url: http://127.0.0.1:8428/api/v1/import/prometheus
+    metrics:
+      - {source: weather.tempin, name: temperature, labels: {loc: in}}
+      - {source: weather.humidityin, name: air_humidity, labels: {loc: in}}
+      - {source: weather.baromabs, name: air_pressure, labels: {loc: in}}
+      - {source: weather.temp, name: temperature, labels: {loc: out}}
+      - {source: weather.humidity, name: air_humidity, labels: {loc: out}}
+      - {source: weather.winddir, name: wind_direction}
+      - {source: weather.windspeed, name: wind_speed, labels: {time: instant}}
+      - {source: weather.windgust, name: wind_speed, labels: {time: gust}}
+      - {source: weather.maxdailygust, name: wind_speed, labels: {time: day}}
+      - {source: weather.rainratein, name: rain_rate}
+      - {source: weather.eventrainin, name: rain, labels: {time: event}}
+      - {source: weather.hourlyrainin, name: rain, labels: {time: hour}}
+      - {source: weather.dailyrainin, name: rain, labels: {time: day}}
+      - {source: weather.weeklyrainin, name: rain, labels: {time: week}}
+      - {source: weather.monthlyrainin, name: rain, labels: {time: month}}
+      - {source: weather.yearlyrainin, name: rain, labels: {time: year}}
+      - {source: weather.totalrainin, name: rain, labels: {time: total}}
+      - {source: weather.solarradiation, name: solar_radiation}
+      - {source: weather.uv, name: uv_index}
+      - {source: weather.wh65batt, name: battery_state, labels: {loc: out}}

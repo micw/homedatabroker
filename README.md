@@ -74,7 +74,7 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | `hdb_aggregation_unavailable_total` | Scheduled results omitted per aggregation source: `reason="missing"` for strict inputs, `reason="overflow"` for arithmetic limits. |
 | `hdb_source_connected` | 1 after a full MQTT SUBACK or a successful serial open, otherwise 0. |
 | `hdb_source_reconnects_total` | MQTT or serial attempts after the first. |
-| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT or serial session; MQTT `decode`, `expansion` or `projection` at most once per reason per affected publication. Serial `decode` counts rejected framing or message candidates, not lost readings; `projection` counts over-limit batches. |
+| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT or serial session; MQTT `decode`, `expansion` or `projection` at most once per reason per affected publication. Serial `decode` counts rejected framing or message candidates, not lost readings; `projection` counts over-limit batches. Ecowitt counts `auth` and `decode` rejections after transport checks and `projection` failures. |
 | `hdb_output_connected` | MQTT outputs only: 1 after CONNACK until a session failure or shutdown. |
 | `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
@@ -158,6 +158,47 @@ Set an absolute device path, preferably a stable symlink. The port uses raw 8N1 
 
 Each valid telegram emits the same names, decimal values and units as the MQTT decoder, without a metric prefix or labels. Route `meter.powerTotal` or `meter.energyImportTotal` directly. Both CRCs must pass. After a broken transmission, the first complete, valid frame with readings wins, even if it is embedded in an unfinished frame. The source retries disconnected devices once a second. A connected but silent port is not proof of fresh data. See [ADR 0016](docs/adr/0016-serial-sml.md).
 
+## Ecowitt weather stations (after v2.0)
+
+Use a build containing the `ecowitt` source; the published v2.0 image predates it. No intermediate MQTT broker is required. Each source registers a POST path on an explicit IP and port. The broker binds once per address, even for multiple sources. Leave probes on a separate port.
+
+```yaml
+sources:
+  - id: weather
+    type: ecowitt
+    listen: 127.0.0.1:8081
+    path: /data/report/
+    stations:
+      - passkey: synthetic-east
+        labels: {sensor: east}
+      - passkey: synthetic-west
+        labels: {sensor: west}
+outputs:
+  - id: history
+    type: openmetrics
+    url: http://127.0.0.1:8428/api/v1/import/prometheus
+    metrics:
+      - {source: weather.temp, name: temperature, labels: {loc: out}}
+      - {source: weather.windspeed, name: wind_speed, labels: {time: instant}}
+```
+
+Configure either a single `passkey` (no station labels) or `stations` with 1–64 unique keys and distinct, nonempty static label sets. Quote keys as strings; do not put real keys in examples, labels, logs or URLs. A multi-station source needs label-preserving OpenMetrics routes: console and static MQTT topics cannot distinguish its stations. Labeled observations do not feed unlabeled sums. The default `/data/report/` also accepts `/data/report`. Different sources may share a listener with different paths, not the same path. Do not send query parameters.
+
+Send `application/x-www-form-urlencoded` with an exact `PASSKEY` field and imperial Ecowitt values. Success (204) means local processing, not confirmed storage. Unknown keys return 403. Unknown weather fields are ignored. Duplicate form keys, invalid encoding or a report with no usable measurements return 400. Each body is limited to 16 KiB, 256 fields, 128 bytes per name and 1024 per value. Requests time out after five seconds. Restrict HTTP to a trusted network; the station identifier is not transport security.
+
+See the [single-station metric example](tests/fixtures/ecowitt.yaml) and [multi-station legacy example](tests/fixtures/ecowitt-multi.yaml). Use separate deployments and their respective historical labels when migrating. For Kubernetes, bind to `0.0.0.0:8081` and set `pushPorts: [8081]` in the [chart values](helm/homedatabroker/values.yaml). This creates an internal Service, not an Ingress. Switch the existing ingress only after comparing isolated outputs. Remove any superseded MQTT route for the same series before enabling the new writer.
+
+| Input | Output |
+| --- | --- |
+| `tempf`, `tempinf`, `humidity`, `humidityin` | `temp`, `tempin` in °C; humidity in % |
+| `baromrelin`, `baromabsin` | `baromrel`, `baromabs` in hPa |
+| `windspeedmph`, `windgustmph`, `maxdailygustmph` (also `maxdailygust`), `winddir` | `windspeed`, `windgust`, `maxdailygust` in km/h; direction in degrees |
+| `rainratein`, `{event,hourly,daily,weekly,monthly,yearly,total}rainin` | Drop the final `in` for mm/h or mm. The original names retain inches for legacy histories. Never mix the two on one series. |
+| `solarradiation`, `uv`, `wh65batt` | W/m², UV index, numeric battery flag |
+| Outdoor temperature and humidity | `dewpoint` (humidity ≥ 1%); with wind speed also `feelslike`, both °C |
+
+Temperatures round to 12 decimal places. Derived indices use floating-point weather formulas. See [field limits and conversions](src/ecowitt/weather.rs) and [ADR 0017](docs/adr/0017-ecowitt.md).
+
 ## Modbus TCP and UDP input
 
 Validate the [read-only example](tests/fixtures/modbus.yaml) offline with `cargo run --locked -- validate --config tests/fixtures/modbus.yaml`. It uses a reserved host and synthetic registers. Both `modbus-tcp` and `modbus-udp` use MBAP framing, **not** RTU over TCP. Specify `connection.host` and optionally `connection.port` (default **502**, correcting the Java default of 509). `unitId` defaults to 0; set the actual unit required by your endpoint.
@@ -199,6 +240,7 @@ Build with `cargo build --locked` first. The following additional tests run on l
 python3 tests/solar.py
 python3 -B tests/sml.py
 python3 -B tests/serial.py
+python3 -B tests/ecowitt.py
 python3 -B tests/modbus.py
 python3 -B tests/aggregation.py
 python3 -B tests/publish.py
@@ -225,7 +267,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation`, `sml-serial` (Linux) and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console`, `openmetrics` and `mqtt` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy`, `ecowitt`, `modbus-tcp`, `modbus-udp`, `aggregation`, `sml-serial` (Linux) and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console`, `openmetrics` and `mqtt` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 

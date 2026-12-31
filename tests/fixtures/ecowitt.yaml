@@ -1,0 +1,23 @@
+# Synthetic single-station replacement for a metric MQTT weather feed.
+# Use a private copy and set the real station key and import endpoint.
+sources:
+  - id: weather
+    type: ecowitt
+    listen: 127.0.0.1:8081
+    passkey: synthetic-station
+outputs:
+  - id: history
+    type: openmetrics
+    url: http://127.0.0.1:8428/api/v1/import/prometheus
+    metrics:
+      - {source: weather.baromrel, name: airPressure, labels: {sensor: home, unit: hPa}}
+      - {source: weather.rainrate, name: rainrate, labels: {sensor: home, unit: mm/h}}
+      - {source: weather.eventrain, name: rain, labels: {sensor: home, period: event, unit: mm}}
+      - {source: weather.dailyrain, name: rain, labels: {sensor: home, period: day, unit: mm}}
+      - {source: weather.windspeed, name: wind_speed, labels: {sensor: home, period: instant, unit: km/h}}
+      - {source: weather.windgust, name: wind_speed, labels: {sensor: home, period: gust, unit: km/h}}
+      - {source: weather.maxdailygust, name: wind_speed, labels: {sensor: home, period: maxdailygust, unit: km/h}}
+      - {source: weather.winddir, name: wind_direction, labels: {sensor: home}}
+      - {source: weather.feelslike, name: temperature, labels: {sensor: home, type: feelslike, unit: °C}}
+      - {source: weather.temp, name: temperature, labels: {sensor: home, type: outside, unit: °C}}
+      - {source: weather.humidity, name: humidity, labels: {sensor: home, type: outside, unit: '%'}}
