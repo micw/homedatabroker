@@ -1,0 +1,16 @@
+# 0017 — Ecowitt stations on shared HTTP listeners
+
+The owner chose a dedicated `ecowitt` source, not overlapping `extract` and `profile` switches. The existing MQTT JSON input remains independent. No extra MQTT publication, device polling, deployment change or automatic migration. Use the existing Hyper HTTP/1 stack for bounded POST transport, not a second framework. Keep health and operational metrics on their separate listener.
+
+## Transport and identity
+
+- Group active routes by explicit IP and nonzero port, prebind all listeners before running workers. One supervised source task per listener, separate counters per logical source, not per address or secret. Paths default to `/data/report/`; a single trailing slash is optional. Reject conflicting routes, including across includes. Do not silently combine overlapping addresses or the probe listener. Require an exact literal path, no query parameters, dynamic paths or redirects.
+- At most 32 concurrent connections per listener, one request per connection, five seconds including headers and body. Limit headers, URL-encoded body (16 KiB including chunked data), field count (256), key size and value size. Reject invalid escapes, UTF-8 and duplicate decoded keys. Do not echo requests, headers, passkeys or error details. Never expose a station credential as a series label. Restrict ingress to trusted networks; plain HTTP and a device identifier do not provide transport security.
+- Configure either `passkey` for a single unlabeled station or `stations` (1–64 unique passkeys and distinct sets of nonempty static labels). Require exactly one uppercase `PASSKEY` in each form. Use the already transitive pure-Rust `subtle` crate (BSD-3-Clause) for fixed-width comparisons. Keep station labels when routing: do not merge identities by overriding them or using one static MQTT target for different stations.
+- Reply 204 after synchronous admission to the normal best-effort pipeline, not after remote storage. 400 malformed or no usable data, 403 missing/unknown station, 404 unknown route, 405 wrong method, 413 oversized body, 415 unsupported media. Do not wait on a remote output. A failed local dispatch must reach the supervisor even if the requesting peer has disconnected. Do not keep producer handles alive after cancellation.
+
+## Weather contract
+
+Each POST forms one acquisition at receipt time. Decode known imperial Ecowitt fields into normalized metric names and units. Skip unknown and unusable individual observations; never substitute zero. Derive weather indices only from available inputs. Keep original rain fields with the `in` suffix separately: the older [direct importer](https://github.com/micw/ecowitt2openmetrics/blob/master/ecowitt2openmetrics.py) exported inches without conversion, while [ecowitt2mqtt](https://github.com/bachya/ecowitt2mqtt/tree/c1a78a90e60eef5ab4a28bedcfa59b96a1e7d053) can export metric values. Never mix inches and millimeters under one historical series identity. Preserve each installation's labels and unit choices in explicit output rules.
+
+Verify shared and independent listeners, auth and label isolation, conversions and derived values, invalid input and size limits, startup conflicts, shutdown and probes with synthetic data only. Compare old/new output separately per installation before any approved cutover.
