@@ -51,6 +51,10 @@ fn report(text: String) {
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
+    if args.len() == 1 && env::args_os().nth(1).is_some_and(|arg| arg == "--version") {
+        println!("homedatabroker {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let usage = || {
         eprintln!(
             "Usage: homedatabroker validate --config FILE | run --config FILE [--health-listen IP:PORT]"

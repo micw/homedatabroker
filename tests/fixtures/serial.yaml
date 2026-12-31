@@ -1,0 +1,14 @@
+# Linux. Validate offline. To run, replace the path with your dedicated SML push reader.
+sources:
+  - id: meter
+    type: sml-serial
+    connection:
+      port: /dev/serial/by-id/example-reader
+      baud: 9600
+outputs:
+  - id: terminal
+    type: console
+    metrics:
+      - source: meter.powerTotal
+      - source: meter.energyImportTotal
+      - source: meter.energyExportTotal

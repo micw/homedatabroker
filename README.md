@@ -1,6 +1,41 @@
-# HomeDataBroker
+# HomeDataBroker v2.0
 
-This branch is the Rust rewrite in progress. Use stable Rust (edition 2024), rustfmt and Clippy. Run `./check` for local verification. See the [roadmap](docs/roadmap.md) and [migration contract](docs/adr/0001-migration.md). Migration is incremental.
+HomeDataBroker collects measurements from meters and home automation devices, computes scheduled sums and sends readings to MQTT, the console or a time-series database such as VictoriaMetrics. **Version 2.0 replaces the Java application with a native Rust binary.** No JVM is required.
+
+## Why Rust? About 98.6% less memory in one installation
+
+In our home installation, the Java broker averaged **177.64 MiB** of container working set. Its Rust replacement averaged **2.55 MiB**, including the MQTT bridge workload previously handled by a separate process. The previous pair together averaged 179.83 MiB. These are production observations, not a controlled benchmark or a memory limit recommendation.
+
+We compared 60 samples of `container_memory_working_set_bytes` per container at 30-second intervals in separate 30-minute windows on December 31, 2026. The Rust measurement was taken on the pre-release state-mapping build without a serial reader. Device activity, configuration, buffered output and uptime affect memory use. We did not measure a corresponding reduction in CPU use.
+
+## Upgrading from Java
+
+| Area | Available in v2.0 | Not carried over or changed |
+| --- | --- | --- |
+| MQTT input | RAW, JSON, SML, SML_HEX, TLS, per-field labels, device timestamps and state-to-number mapping | Retained snapshots are ignored by default; opt in with `retained: accept`. |
+| Electricity meters | [Linux serial SML](#serial-sml-on-linux) and SML over MQTT | No direct `tibber-pulse-http` or Pulse Bridge WebSocket client. Both old and new firmware need consideration for a future port. |
+| Modbus | Read-only TCP and UDP input registers (FC04) | Port now defaults to 502 instead of 509. Set it explicitly when migrating. |
+| Calculations | Scheduled sums, input expiry, strict or partial results; dummy input for testing | Only the documented seconds-based cron subset, not arbitrary Spring schedules. |
+| Outputs | Console, batched HTTP(S) `openmetrics` push and MQTT | MQTT sends plain decimals, latest pending value per topic, QoS 0, not retained. No durable replay. |
+| Victron | Standard Modbus and MQTT where applicable | No `victron-dbus`, `victron-dbus-gridmeter` or `victron-mqtt-gridmeter` adapters. Plain MQTT is not a drop-in replacement for their protocol. |
+| Web | Optional health probes, `/healthcheck` and operational `/metrics` | No Java web UI, `/metrics/sources` or `/rest/metrics/sources`. Operational metrics are not sensor readings. |
+
+**Missing a feature?** We are happy to add new functionality and port older Java features where there is demand. [Open an issue](https://github.com/micw/homedatabroker/issues/new) describing your use case, device and firmware, expected output and a sanitized example. Please omit credentials, device IDs and raw meter captures.
+
+Validate a private copy of your configuration first. Compare outputs in isolation and stop the old writer before starting its replacement. See the [cutover guide](docs/development/cutover.md), [Java reference](https://github.com/micw/homedatabroker/tree/3ad894482670010d761ce59085c2ddd6fc4edebf) and [roadmap](docs/roadmap.md).
+
+## Quick start
+
+With current stable Rust, try the [local example](config.example.yaml) without devices, credentials or network services. Stop with Ctrl-C.
+
+```sh
+cargo build --release --locked
+target/release/homedatabroker --version
+target/release/homedatabroker validate --config config.example.yaml
+target/release/homedatabroker run --config config.example.yaml
+```
+
+See [more examples](Examples.md). For development, install rustfmt and Clippy and run `./check`.
 
 ## Rust branch images
 
@@ -31,9 +66,9 @@ With `--health-listen 127.0.0.1:8080`, run `curl -fsS http://127.0.0.1:8080/metr
 | --- | --- |
 | `hdb_source_measurements_total` | Measurements produced before routing, including unmapped readings. |
 | `hdb_aggregation_unavailable_total` | Scheduled results omitted per aggregation source: `reason="missing"` for strict inputs, `reason="overflow"` for arithmetic limits. |
-| `hdb_source_connected` | MQTT only: 1 after the current session's complete successful SUBACK, otherwise 0. |
-| `hdb_source_reconnects_total` | MQTT attempts after the first. |
-| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT session; `decode`, `expansion` or `projection` at most once per reason per affected publication. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
+| `hdb_source_connected` | 1 after a full MQTT SUBACK or a successful serial open, otherwise 0. |
+| `hdb_source_reconnects_total` | MQTT or serial attempts after the first. |
+| `hdb_source_errors_total` | `reason="poll"` per failed Modbus poll; `reason="session"` per failed MQTT or serial session; `decode`, `expansion` or `projection` at most once per reason per affected publication or serial frame. Decode covers invalid matched encodings and invalid rendered numbers, not every skipped field. |
 | `hdb_output_connected` | MQTT outputs only: 1 after CONNACK until a session failure or shutdown. |
 | `hdb_output_queue_batches`, `hdb_output_queue_bytes` | Outstanding delivery count and estimated bytes, including in-flight requests and retries. |
 | `hdb_output_queue_oldest_seconds` | Age since admission of the oldest outstanding delivery, zero when empty. |
@@ -96,9 +131,26 @@ Use `extract: SML` for binary MQTT payloads or `SML_HEX` for a continuous hex st
   labels: {meter: '$(TOPIC:2)', obis: '$(SML:OBIS)'}
 ```
 
-For source `mqtt`, select e.g. `{source: mqtt.grid.energyImportTotal, name: energyImportTotal}`. Each numeric reading supplies `$(VALUE)` and `$(UNIT)` by default. Names use the [Java-compatible OBIS table](src/mqtt/sml.rs), falling back to the full OBIS code. Rename unknown codes to valid metric names for HTTP. `$(PAYLOAD)` and JSON placeholders are not available on SML mappings.
+For source `mqtt`, select e.g. `{source: mqtt.grid.energyImportTotal, name: energyImportTotal}`. Each numeric reading supplies `$(VALUE)` and `$(UNIT)` by default. Names use the [Java-compatible OBIS table](src/sml.rs), falling back to the full OBIS code. Rename unknown codes to valid metric names for HTTP. `$(PAYLOAD)` and JSON placeholders are not available on SML mappings.
 
-Only the first transport frame is used. Transport and message CRCs must pass. Readings use receipt time; a seconds index is not a UTC timestamp. See [ADR 0009](docs/adr/0009-mqtt-sml.md) for the 64-bit integer and 256-reading limits. This is not a serial port driver.
+For MQTT only the first transport frame per publication is used. Transport and message CRCs must pass. Readings use receipt time; a seconds index is not a UTC timestamp. See [ADR 0009](docs/adr/0009-mqtt-sml.md) for the 64-bit integer and 256-reading limits.
+
+## Serial SML on Linux
+
+Use a dedicated serial reader for meters that continuously send binary SML telegrams. No MQTT broker is needed. The [complete example](tests/fixtures/serial.yaml) prints power and energy counters to the console.
+
+```yaml
+sources:
+  - id: meter
+    type: sml-serial
+    connection:
+      port: /dev/serial/by-id/example-reader
+      baud: 9600
+```
+
+Set an absolute device path, preferably a stable symlink. The port uses raw 8N1 with no flow control; `baud` defaults to 9600. The broker reads only, without wake-up commands or protocol negotiation. Grant the service account access to just this device. Containers need the device passed through and appropriate group permissions; the Helm chart does not expose host devices by default.
+
+Each valid telegram emits the same names, decimal values and units as the MQTT decoder, without a metric prefix or labels. Route `meter.powerTotal` or `meter.energyImportTotal` directly. Both CRCs must pass. Bad frames are discarded; the source retries disconnected devices once a second. A connected but silent port is not proof of fresh data. See [ADR 0016](docs/adr/0016-serial-sml.md).
 
 ## Modbus TCP and UDP input
 
@@ -140,6 +192,7 @@ Build with `cargo build --locked` first. The following additional tests run on l
 ```sh
 python3 tests/solar.py
 python3 -B tests/sml.py
+python3 -B tests/serial.py
 python3 -B tests/modbus.py
 python3 -B tests/aggregation.py
 python3 -B tests/publish.py
@@ -166,7 +219,7 @@ The current-thread Tokio runtime (MIT) provides async workers, timers, bounded c
 cargo run --locked -- validate --config tests/fixtures/dummy-console.yaml
 ```
 
-Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation` and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console`, `openmetrics` and `mqtt` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
+Supported: `dummy`, `modbus-tcp`, `modbus-udp`, `aggregation`, `sml-serial` (Linux) and `mqtt` (RAW, JSON, SML or SML_HEX) inputs, `console`, `openmetrics` and `mqtt` outputs. Validation checks YAML structure, Modbus schedules and register spans, aggregation schedules and dependency cycles without starting a broker. It does **not** evaluate dummy cron syntax, verify that a physical source will publish a referenced metric or compare dummy numeric bounds. Exit 0: valid; 1: configuration errors; 2: incorrect invocation. Diagnostics use `file:line:column: path: reason`. No configuration dump.
 
 Use a trusted local configuration: relative includes are read at their declaration site, including repeated sections. Limits: 1 MiB per file, 8 MiB total input, 64 file visits, 16 nested files including the root, 64 YAML levels, an 8 MiB per-document node/scalar budget including alias expansion, and the first 100 diagnostics. See [the configuration contract](docs/adr/0002-config.md) for intentional differences from Java.
 
@@ -175,84 +228,3 @@ Use a trusted local configuration: relative includes are read at their declarati
 Source IDs cannot contain dots. `mqtt.wetter.temp` selects metric `wetter.temp` of source `mqtt`. `Plan::router()` compiles console references separately from `validate`; it checks the shape of the reference, not whether the source is active. `Router::route` takes one acquisition and returns a batch per matched output without doing I/O.
 
 [Routing rules](docs/adr/0004-routing.md) for OpenMetrics mappings support an optional `name`, `inheritLabels` (default true), and explicit `labels` that take precedence.
-
-## Java reference (not Rust feature claims)
-
-This is a middleware that will be able to read metrics from various sources, transform/aggregate it and write it back to various targets.
-
-This project is in an early stage. My plan is to consolidate several of my similar projects into this one.
-
-See [Examples.md](Examples.md) for configuration examples.
-
-## Sources
-
-### ModBus-TCP
-
-This source can read Modbus registers via standard Modbus TCP. I use it already in production to read my Growatt TL3-X PV inverter via a PE11 RS485-to-Ethernet adapter.
-
-No documentation available yet, see config.example.yaml for an example that works for my PV inverter.
-
-### MQTT Source
-
-This source is able to read arbitrary metrics from MQTT topics. Payload extraction is implemented for a few formats:
-
-* RAW (each topic contains a number)
-* SML (each topic contains a binary SML encoded message
-* SML_HEX (like SML but the message is hex encoded)
-* JSON
-
-By using "MQTT Source" along with "OpenMetrics Http Output" you can now replace https://github.com/micw/mqtt2openmetrics with HomeDataBroker.
-
-### Tibber Pulse HTTP
-
-This source allows to read SML directly from a Tibber Pulse device. It allows to replace https://github.com/micw/tibber-pulse-reader with HomeDataBroker.
-
-## Aggregation
-
-The aggregation source can run calculations on other sources. It has two modes of operation:
-
-### externally triggered aggregations
-
-In this mode, each new input value results in a new output value. Optionally the output can be delayed, so that several inputs that updates the values within a timeframe are aggregates into one output.
-
-TODO: this is not implemented yet!
-
-### cron triggered aggregations
-
-In this mode, all input values are collected. Every defined interval, the aggregation is evaluated and a new output value is published.
-
-
-## Outputs
-
-### OpenMetrics Http Output
-
-Sends metrics in OpenMetrics format to a HTTP endpoint (e.g. for Victoria Metrics, see  https://docs.victoriametrics.com/#how-to-import-data-in-prometheus-exposition-format).
-
-Supports HTTP(s) and optional basic authentication.
-
-No documentation available yet, see config.example.yaml for an example that works for my PV inverter.
-
-#### Persistence (planned)
-
-When this feature is in place, OpenMetrics Http Output will be able to persist metrics if the endpoint is not available and batch-upload the outstanding metrics as soon as the endpoint is available again
-
-### MQTT Output (work-in-progress)
-
-This output will be able publish metrics via MQTT. MQTT works. Need to implement reconnenct handling, tests, docs.
-
-### Victron Output
-
-This output can be used to feed grid meter data into Victron Venus OS device. My personal use case is to provide grid data to my Victron Multiplus II battery inverter.
-
-
-## Web UI
-
-Metrics from all sources are exposed via HTTP on port 8080. To disable the webserver, set `spring.main.web-application-type=NONE` in application.yaml or via environment variable.
-
-The following endpoints are available:
-
-* `/healthcheck` - A simple endpoint that just returns 'OK' when the application runs
-* `/rest/metrics/sources` - All metrics as REST endpoint (JSON)
-* `/metrics/sources` - All metrics as OpenMetrics endpoint to be scraped by Prometheus
-
-A minimal website to display the metrics from `/rest/metrics/sources` is available at `/`.
