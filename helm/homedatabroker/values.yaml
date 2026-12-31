@@ -4,6 +4,13 @@
 config: {}
 existingSecret: ""
 
+# Optional ClusterIP Service for HTTP push inputs, e.g. pushPorts: [8081, 8082].
+# List each configured listener once, even when several paths share it. This
+# forwards TCP ports, not individual paths; it does not configure listeners.
+# Use integers 1024–65535 except 8080 (health and metrics). Restrict access
+# to trusted clients. An empty list creates no Service.
+pushPorts: []
+
 image:
   repository: ghcr.io/micw/homedatabroker
   pullPolicy: Always

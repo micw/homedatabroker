@@ -32,6 +32,23 @@ class Chart(unittest.TestCase):
         self.assertEqual(selector["app.kubernetes.io/instance"], release)
         self.assertLessEqual(selector.items(), spec["template"]["metadata"]["labels"].items())
 
+        push_ports = values.get("pushPorts", [])
+        kinds = ["Deployment"]
+        if "config" in values:
+            kinds.append("Secret")
+        if push_ports:
+            kinds.append("Service")
+            service, = [d for d in docs if d["kind"] == "Service"]
+            self.assertEqual(service["spec"], {
+                "type": "ClusterIP",
+                "selector": selector,
+                "ports": [
+                    {"name": f"push-{p}", "protocol": "TCP", "port": p, "targetPort": p}
+                    for p in push_ports
+                ],
+            })
+        self.assertCountEqual([d["kind"] for d in docs], kinds)
+
         pod = spec["template"]["spec"]
         container, = pod["containers"]
         self.assertEqual(container["args"], [
@@ -101,6 +118,23 @@ class Chart(unittest.TestCase):
         self.assertEqual(container["resources"]["requests"]["cpu"], "75m")
         self.assertEqual(container["image"], "registry.invalid/broker:v2")
         self.assertEqual(container["imagePullPolicy"], "Never")
+
+    def test_push_ports(self):
+        defaults = self.render("demo", existingSecret="external-config")
+        for ports in [[], [8081], [8081, 8082], [1024, 65535]]:
+            with self.subTest(ports=ports):
+                rendered = self.render("demo", existingSecret="external-config", pushPorts=ports)
+                self.assertEqual(rendered, defaults)
+        self.render("inline", config=SOLAR, pushPorts=[8081])
+
+    def test_invalid_push_ports(self):
+        for ports in [None, False, {}, 8081, ["8081"], [8081.5], [0], [1023], [65536],
+                      [8081, 8080], [8081, 8081]]:
+            with self.subTest(ports=ports):
+                result = template("demo", {"image": IMAGE, "existingSecret": "external-config",
+                                           "pushPorts": ports})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("pushPorts", result.stderr)
 
     def test_invalid_values(self):
         for values in [
