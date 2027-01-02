@@ -498,6 +498,7 @@ impl Mqtt {
         let mappings: Vec<_> = self
             .subscribe
             .iter()
+            .filter(|s| s.message.is_none())
             .filter(|s| !publish.retain || matches!(s.retained, Retained::Accept))
             .filter(|s| s.topics.iter().any(|Filter(f)| matches(f, &levels)))
             .collect();

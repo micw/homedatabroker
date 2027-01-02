@@ -190,7 +190,8 @@ pub(crate) fn validate_routes(plan: &Plan, sites: &[Vec<Diagnostic>]) -> Result<
             Ok(())
         };
         match &out.config {
-            Output::State(_) => {} // Only aggregation references are valid.
+            Output::Forward(_) => {} // Only MESSAGE subscriptions.
+            Output::State(_) => {}   // Only aggregation references are valid.
             Output::Mqtt(m) => {
                 for (i, r) in m.routes.iter().enumerate() {
                     check_plain(i, r.source_id(), r.metric_name())?;

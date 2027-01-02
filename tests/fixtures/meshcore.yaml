@@ -1,0 +1,61 @@
+# Synthetic RFC 8032 test identity, NOT a real observer. Replace every ID together.
+# Deploy one instance and one read-only identity mount per device.
+sources:
+  - id: observer
+    type: mqtt
+    mqttHost: 127.0.0.1
+    subscribe:
+      - topics: [meshcore/D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A/packets]
+        extract: MESSAGE
+        message: packets
+        qos: 0
+        retained: ignore
+        maxPayloadBytes: 8192
+        validate:
+          type: meshcorePacket
+          originId: D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A
+      - topics: [meshcore/D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A/status]
+        extract: MESSAGE
+        message: status
+        qos: 0
+        retained: ignore
+        validate:
+          type: meshcoreStatus
+          originId: D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A
+outputs:
+  - id: analyzer
+    type: mqtt
+    mqttTransport: websocket
+    mqttHost: observer.example.invalid
+    mqttPort: 443
+    mqttPath: /
+    mqttTls: true
+    mqttClientId: synthetic-observer-a
+    authentication:
+      type: meshcore
+      publicKey: D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A
+      publicKeyFile: /keys/public-key
+      privateKeyFile: /keys/private-key
+    maxInFlight: 32
+    lastWill:
+      topic: meshcore/LEJ/D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A/status
+      qos: 1
+      retain: true
+      payload:
+        origin_id: D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A
+        origin: synthetic-observer
+        status: offline
+        timestamp: $(NOW)
+    forward:
+      - source: observer.packets
+        topic: meshcore/LEJ/D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A/packets
+        qos: 1
+        retain: false
+        delivery: event
+      - source: observer.status
+        topic: meshcore/LEJ/D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A/status
+        qos: 1
+        retain: true
+        delivery: state
+        expireAfter: 150s
+        onExpire: lastWill

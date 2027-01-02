@@ -1,8 +1,12 @@
-//! MQTT 3.1.1 RAW, JSON and SML input and latest-only output. One PUBLISH is one acquisition, even when
+//! MQTT 3.1.1 measurements, retained state and directed messages. One PUBLISH is one acquisition, even when
 //! several subscription mappings match. Remote state never gates readiness.
 mod connection;
+pub(crate) mod forward;
+pub(crate) mod forward_transport;
 mod json;
 pub(crate) mod latest;
+mod mesh_auth;
+mod message;
 mod publish;
 pub(crate) mod state;
 mod state_fields;
@@ -106,6 +110,7 @@ struct Subscription {
     retained: Retained,
     extract: Extract,
     metrics: Vec<mapping::Metric>,
+    message: Option<message::Mapping>,
 }
 
 #[derive(Config)]
@@ -165,6 +170,13 @@ impl<'a> Locations<'a> {
 impl Config for Subscription {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let mut fields = c.fields(errors)?;
+        // Use a disjoint schema so neither side accepts fields from the other.
+        if let hdb_config::yaml::Kind::Scalar(kind) = &fields.location("extract").node.kind
+            && kind == "MESSAGE"
+        {
+            fields.take("extract");
+            return message::decode(fields, errors);
+        }
         let common = Locations::new(&fields, "metric");
         let list = fields.location("metrics");
         let entries = fields.take("metrics");
@@ -231,6 +243,7 @@ impl Config for Subscription {
             retained: cfg.retained,
             extract: cfg.extract,
             metrics,
+            message: None,
         })
     }
 }
@@ -244,6 +257,7 @@ enum Extract {
     Json,
     Sml,
     SmlHex,
+    Message,
 }
 
 impl Extract {
@@ -301,7 +315,10 @@ impl Config for Extract {
             "SML" => Some(Self::Sml),
             "SML_HEX" => Some(Self::SmlHex),
             _ => {
-                c.error(errors, "expected RAW, JSON, SML or SML_HEX extraction");
+                c.error(
+                    errors,
+                    "expected RAW, JSON, SML, SML_HEX or MESSAGE extraction",
+                );
                 None
             }
         }
@@ -339,6 +356,12 @@ impl Mqtt {
             > 256
         {
             return Err("expected at most 256 MQTT metric mappings per source");
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for message in self.subscribe.iter().filter_map(|s| s.message.as_ref()) {
+            if !names.insert(&message.name) {
+                return Err("duplicate MQTT message name within source");
+            }
         }
         // Fixed header, packet id, then a length and QoS per distinct filter.
         if 7 + self

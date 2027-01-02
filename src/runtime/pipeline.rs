@@ -36,6 +36,7 @@ fn preflight(plan: &Plan) -> WorkerResult {
     }
     // A caller can compose or modify a public Plan after loading it.
     crate::mqtt::state::validate(plan).map_err(|why| why.message)?;
+    crate::mqtt::forward::validate(plan).map_err(|why| why.message)?;
     let mut routes = HashMap::new();
     for output in &plan.outputs {
         if output.id.len() > MAX_FIELD {
@@ -43,7 +44,7 @@ fn preflight(plan: &Plan) -> WorkerResult {
         }
         match &output.config {
             // Validated together, including cross-output topic ownership.
-            crate::Output::State(_) => {}
+            crate::Output::State(_) | crate::Output::Forward(_) => {}
             crate::Output::Console(config) => {
                 for metric in &config.metrics {
                     *routes.entry(metric.source.clone()).or_insert(0usize) += 1;
@@ -124,6 +125,13 @@ pub async fn run_with_probes(
     address: Option<std::net::SocketAddr>,
 ) -> Result<String, String> {
     preflight(&plan)?;
+    // Resolve every mounted identity before binding or starting any worker.
+    let mut plan = plan;
+    for out in &mut plan.outputs {
+        if let crate::Output::Forward(target) = &mut out.config {
+            target.prepare().await?;
+        }
+    }
     let router = Arc::new(plan.router()?);
     let program = crate::aggregation::Program::compile(&plan).map_err(|why| why.to_string())?;
     let mut sum_stats = Vec::new();
@@ -173,9 +181,18 @@ pub async fn run_with_probes(
     let mut tasks = Supervisor::default();
     let mut outputs = HashMap::new();
     let mut states = Vec::new();
+    let mut forwards = crate::mqtt::forward::Router::default();
     let mut stats = Vec::new();
     for (index, output) in plan.outputs.into_iter().enumerate() {
         let (sender, counters) = match output.config {
+            crate::Output::Forward(target) => {
+                let (session, counters) = forwards.add(*target);
+                tasks.output(|worker| session.run(worker));
+                let counters = Counters::Forward(counters);
+                telemetry.output(counters.clone());
+                stats.push((output.id, counters));
+                continue;
+            }
             crate::Output::State(config) => {
                 let (producer, session) = config.split();
                 let counters = crate::mqtt::state::Stats::default();
@@ -263,14 +280,21 @@ pub async fn run_with_probes(
             })
         });
     }
+    let forwards = Arc::new(forwards);
     for (source, source_stats) in brokers {
+        let messages = forwards.clone();
         let sink = ingress.clone();
         tasks.source(|worker| {
-            crate::mqtt::run_observed(source, worker, source_stats.clone(), move |batch| {
-                sink.receive(&batch, &source_stats)
-            })
+            crate::mqtt::run_observed(
+                source,
+                worker,
+                source_stats.clone(),
+                move |batch| sink.receive(&batch, &source_stats),
+                move |source, name, bytes| messages.send(source, name, bytes),
+            )
         });
     }
+    drop(forwards);
     // Each register read emits one measurement, so the total rule limit
     // also bounds Modbus fan-out. Only sources may retain senders during drain.
     groups.start(&mut tasks, move |batch| {

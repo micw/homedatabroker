@@ -39,7 +39,7 @@ impl Config for Mapping {
     }
 }
 
-struct MaxAge(Duration);
+pub(super) struct MaxAge(pub(super) Duration);
 impl Config for MaxAge {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let text = c.scalar(errors)?;

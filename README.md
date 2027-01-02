@@ -247,6 +247,34 @@ Use the input's `mqttPort`, `mqttUsername` and `mqttPassword` conventions. Each 
 
 Unlike historical HTTP delivery, only the newest pending value per topic is kept, plus one attempted publish per output. `maxAge` defaults to 30s (integer ms/s/m, 1ms to 1440m). A pending value expires at that age since monotonic acquisition, not device time. An unavailable aggregate clears its pending value. Neither expiry nor invalidation sends a placeholder or clears existing retained broker state. Once a send starts it cannot be recalled. No replay of uncertain writes or guarantee of subscriber receipt. See [ADR 0014](docs/adr/0014-mqtt-output.md).
 
+## Forward MQTT messages and MeshCore observer status (after v2.0)
+
+Use [the MeshCore example](tests/fixtures/meshcore.yaml) for a one-way observer uplink. It is intentionally not runnable against a public broker. `validate` checks the plan offline; `run` checks mounted keys before connecting. For ordinary byte forwarding without MeshCore, omit `authentication` and `validate`, for example:
+
+```yaml
+sources:
+  - id: local
+    type: mqtt
+    mqttHost: 127.0.0.1
+    subscribe:
+      - {topics: [sensor/events], extract: MESSAGE, message: events}
+outputs:
+  - id: uplink
+    type: mqtt
+    mqttHost: 127.0.0.1
+    mqttPort: 1884
+    maxInFlight: 32
+    forward:
+      - {source: local.events, topic: building/events, delivery: event, qos: 1, retain: false}
+```
+
+- Each `MESSAGE` mapping takes one literal topic, QoS 0 and `retained: ignore` by default and by design. Names must be unique within the source (1–64 ASCII letters, digits, dot, underscore or hyphen). `maxPayloadBytes` is 1–8192, default 8192. Payloads stay byte-for-byte intact, including binary data and identical events. This path does not generate numeric measurements.
+- `forward` replaces `metrics` or `messages` on that output. Use up to 32 static routes per output. `delivery: event` publishes at QoS 1 without retain, in order, while connected. Each destination independently drops new events when disconnected or full (`maxInFlight`: 1–32, default 32). No disk queue, cross-session retry or exactly-once guarantee. Monitor `hdb_source_messages_total`, output outcomes, connection and queue metrics. Aliases, bridges and other writers must be checked separately.
+- A single `delivery: state` route per output uses retained QoS 1, `expireAfter` (1ms–1440m, suffix ms/s/m), `onExpire: lastWill` and the same topic as the connection's retained QoS 1 `lastWill`. The latest fresh device status is replayed on reconnect; a new connection **does not** generate device `online`. A local device Will is forwarded just like any other live status. If the device stops reporting, the uplink publishes the fallback. On graceful shutdown it sends that payload explicitly; on connection loss the target broker issues the registered Will. `payload` is a flat JSON object of string fields; a whole value `$(NOW)` becomes UTC at CONNECT for the broker Will, or at send time for a local fallback. This is separate from the display's automatic `availability`.
+- For secure WebSockets select `mqttTransport: websocket`, `mqttTls: true`, `mqttHost` without a scheme, optional `mqttPort` (443), `mqttPath` (`/`, no query) and optionally `mqttClientId`. Each target has a clean, publish-only session. Use a separate output per target and mount one trusted key pair per observer instance. Keep the existing local monitor path independent. Stop the old publisher for an identity before activating its replacement.
+- `authentication.type: meshcore` requires WSS, a DNS host, an uppercase 64-digit hex `publicKey` and an absolute `privateKeyFile` containing a 128-digit hex expanded orlp key, **not** a seed or seed-plus-public-key. `publicKeyFile` optionally cross-checks the mount. Never put private keys in YAML or Git. Restart after rotating a key. The uplink signs a fresh 24-hour credential on each connect and renews after 23 hours. Use a reliable clock.
+- `meshcorePacket` accepts a matching `origin_id`, string `origin`, `type: PACKET`, a 2–255 byte hex `raw` field and either `rx` or `tx` with packet type 4. `meshcoreStatus` accepts matching `online`/`offline` reports. Require unique JSON members. Use `expireAfter: 150s` for the observer. Protect local broker access: these filters do not prove who published a message. See [ADR 0020](docs/adr/0020-forwarding.md).
+
 ## Local acceptance tests
 
 Build with `cargo build --locked` first. The following additional tests run on loopback with synthetic data. Use Linux, Python 3.11+, PyYAML, paho-mqtt 1.6, Europe/Berlin zoneinfo, Mosquitto 2.x and its CLI tools, OpenSSL 3 and the standalone VictoriaMetrics release specified in [the VM test](tests/victoria.py). No private configuration is needed.
@@ -260,6 +288,9 @@ python3 -B tests/modbus.py
 python3 -B tests/aggregation.py
 python3 -B tests/publish.py
 python3 -B tests/display.py
+python3 -B tests/state_slow.py
+python3 -B tests/forward.py
+python3 -B tests/forward_tls.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker
 cargo test --locked --test run -- --ignored

@@ -62,7 +62,7 @@ pub async fn run(
     worker: Worker,
     emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
 ) -> WorkerResult {
-    run_observed(source, worker, Source::default(), emit).await
+    run_observed(source, worker, Source::default(), emit, |_, _, _| {}).await
 }
 
 // The supervisor cancels intake by dropping the future during output drain.
@@ -78,6 +78,7 @@ pub(crate) async fn run_observed(
     worker: Worker,
     stats: Source,
     mut emit: impl FnMut(MeasurementBatch) -> WorkerResult + Send,
+    mut forward: impl FnMut(&str, &str, bytes::Bytes) + Send,
 ) -> WorkerResult {
     source.config.validate()?;
     if source
@@ -133,6 +134,9 @@ pub(crate) async fn run_observed(
                     backoff = INITIAL;
                 }
                 Event::Incoming(Incoming::Publish(publish)) => {
+                    source
+                        .config
+                        .messages(&source.id, &publish, &stats, &mut forward);
                     if let Some(batch) = source
                         .config
                         .observed_acquisition(&source.id, &publish, &stats)

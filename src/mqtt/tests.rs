@@ -47,10 +47,16 @@ async fn complete_current_suback_required_even_with_early_publishes() {
     let stats = crate::runtime::metrics::Source::default();
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     tasks.source(|worker| {
-        run_observed(source, worker, stats.clone(), move |batch| {
-            tx.try_send(batch.measurements[0].value.clone())
-                .map_err(|_| "unexpected publish")
-        })
+        run_observed(
+            source,
+            worker,
+            stats.clone(),
+            move |batch| {
+                tx.try_send(batch.measurements[0].value.clone())
+                    .map_err(|_| "unexpected publish")
+            },
+            |_, _, _| {},
+        )
     });
     let exercise = async {
         let publish = [0x30, 4, 0, 1, b'a', b'7'];
@@ -103,7 +109,7 @@ async fn cancelling_a_subscribed_source_clears_its_gauge() {
         id: "test".into(),
         config,
     };
-    tasks.source(|worker| run_observed(source, worker, stats.clone(), |_| Ok(())));
+    tasks.source(|worker| run_observed(source, worker, stats.clone(), |_| Ok(()), |_, _, _| {}));
     let mut socket = None;
     let shutdown = async {
         let (mut client, id) = peer(&listener).await;

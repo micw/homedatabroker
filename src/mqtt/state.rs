@@ -77,6 +77,13 @@ impl Record for Publisher {
     }
 }
 
+impl Publisher {
+    pub(super) fn owns(&self, broker: &Broker, topic: &str) -> bool {
+        self.broker.endpoint() == broker.endpoint()
+            && (self.availability.0 == topic || self.messages.iter().any(|m| m.topic == topic))
+    }
+}
+
 pub(crate) fn validate(plan: &Plan) -> Result<(), Diagnostic> {
     let mut seen = HashSet::new();
     for output in &plan.outputs {

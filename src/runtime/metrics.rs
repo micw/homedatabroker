@@ -9,6 +9,7 @@ use std::{
 #[derive(Clone, Copy, Default)]
 struct Counts {
     measurements: u64,
+    messages: u64,
     connected: bool,
     sessions_failed: u64,
     polls_failed: u64,
@@ -32,6 +33,11 @@ impl Source {
     pub(crate) fn measurements(&self, n: usize) {
         let mut c = self.counts();
         c.measurements = c.measurements.saturating_add(n as u64);
+    }
+
+    pub(crate) fn message(&self) {
+        let mut c = self.counts();
+        c.messages = c.messages.saturating_add(1);
     }
 
     pub(crate) fn packet(&self, decode_error: bool, expansion_error: bool) {
@@ -125,6 +131,7 @@ pub(super) enum Counters {
     Http(queue::Stats),
     Mqtt(crate::mqtt::latest::Stats),
     State(crate::mqtt::state::Stats),
+    Forward(crate::mqtt::forward_transport::Stats),
 }
 impl Counters {
     pub(super) fn telemetry(&self) -> (queue::Snapshot, std::time::Duration) {
@@ -132,6 +139,7 @@ impl Counters {
             Self::Console(s) | Self::Http(s) => s.telemetry(),
             Self::Mqtt(s) => s.telemetry(),
             Self::State(s) => s.telemetry(),
+            Self::Forward(s) => s.telemetry(),
         }
     }
 }
@@ -177,6 +185,27 @@ impl Metrics {
                 "hdb_source_measurements_total{{source=\"{i}\"}} {}",
                 c.measurements
             );
+        }
+        if self
+            .outputs
+            .iter()
+            .any(|o| matches!(o, Counters::Forward(_)))
+        {
+            header(
+                &mut text,
+                "hdb_source_messages_total",
+                "counter",
+                "Accepted MQTT message mappings before fan-out.",
+            );
+            for (i, (kind, c)) in sources.iter().enumerate() {
+                if *kind == Kind::Mqtt {
+                    let _ = writeln!(
+                        text,
+                        "hdb_source_messages_total{{source=\"{i}\"}} {}",
+                        c.messages
+                    );
+                }
+            }
         }
         header(
             &mut text,
@@ -267,11 +296,12 @@ impl Metrics {
                 }
             }
         }
-        if self
-            .outputs
-            .iter()
-            .any(|o| matches!(o, Counters::Mqtt(_) | Counters::State(_)))
-        {
+        if self.outputs.iter().any(|o| {
+            matches!(
+                o,
+                Counters::Mqtt(_) | Counters::State(_) | Counters::Forward(_)
+            )
+        }) {
             header(
                 &mut text,
                 "hdb_output_connected",
@@ -279,7 +309,10 @@ impl Metrics {
                 "MQTT output session acknowledged by broker.",
             );
             for (i, (_, (s, _))) in outputs.iter().enumerate() {
-                if matches!(self.outputs[i], Counters::Mqtt(_) | Counters::State(_)) {
+                if matches!(
+                    self.outputs[i],
+                    Counters::Mqtt(_) | Counters::State(_) | Counters::Forward(_)
+                ) {
                     let _ = writeln!(
                         text,
                         "hdb_output_connected{{output=\"{i}\"}} {}",
@@ -371,7 +404,7 @@ impl Metrics {
                     ("expired", s.expired_samples),
                 ]
                 .into_iter()
-                .filter(|_| matches!(self.outputs[i], Counters::Mqtt(_))),
+                .filter(|_| matches!(self.outputs[i], Counters::Mqtt(_) | Counters::Forward(_))),
             ) {
                 let _ = writeln!(
                     text,

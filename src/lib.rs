@@ -57,7 +57,8 @@ impl Plan {
                         router.add(&output.id, rule);
                     }
                 }
-                Output::State(_) => {} // Composed from a whole aggregation tick.
+                Output::Forward(_) => {} // Raw messages never enter numeric routing.
+                Output::State(_) => {}   // Composed from a whole aggregation tick.
                 Output::Mqtt(publisher) => {
                     for rule in &publisher.routes {
                         router.add(&output.id, rule.clone());
@@ -77,6 +78,7 @@ impl Plan {
 pub enum Output {
     Mqtt(mqtt::Publisher),
     State(Box<mqtt::state::Publisher>),
+    Forward(Box<mqtt::forward::Target>),
     Console(Console),
     OpenMetrics(Box<http::OpenMetrics>),
 }
@@ -149,6 +151,7 @@ pub fn load(file: &Path) -> Result<Plan, Vec<Diagnostic>> {
     aggregation::Program::compile(&plan).map_err(|why| vec![why])?;
     ecowitt::validate_routes(&plan, &loader.output_sites).map_err(|why| vec![why])?;
     mqtt::state::validate(&plan).map_err(|why| vec![why])?;
+    mqtt::forward::validate(&plan).map_err(|why| vec![why])?;
     Ok(plan)
 }
 
@@ -268,8 +271,15 @@ impl Loader {
             }
         }
         let state = kind.as_deref() == Some("mqtt") && fields.contains("messages");
+        let forward = kind.as_deref() == Some("mqtt") && fields.contains("forward");
         if section == "outputs" {
-            let at = fields.location(if state { "messages" } else { "metrics" });
+            let at = fields.location(if forward {
+                "forward"
+            } else if state {
+                "messages"
+            } else {
+                "metrics"
+            });
             if let Kind::Sequence(items) = &at.node.kind {
                 self.output_sites.push(
                     items
@@ -361,6 +371,16 @@ impl Loader {
                     self.plan.sources.push(Component {
                         id,
                         config: Source::Mqtt(config),
+                    });
+                }
+            }
+            ("outputs", Some("mqtt")) if forward => {
+                if let (Some(id), Some(config)) =
+                    (id, mqtt::forward::Target::decode_fields(fields, errors))
+                {
+                    self.plan.outputs.push(Component {
+                        id,
+                        config: Output::Forward(Box::new(config)),
                     });
                 }
             }
