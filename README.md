@@ -1,6 +1,6 @@
-# HomeDataBroker v2.0
+# HomeDataBroker v2.1
 
-HomeDataBroker collects measurements from meters and home automation devices, computes scheduled sums and sends readings to MQTT, the console or a time-series database such as VictoriaMetrics. **Version 2.0 replaces the Java application with a native Rust binary.** No JVM is required.
+HomeDataBroker collects measurements from meters and home automation devices, computes scheduled aggregates and sends readings to MQTT, the console or a time-series database such as VictoriaMetrics. **Version 2.1 adds Ecowitt uploads, in-memory windows, retained JSON displays and one-way MQTT forwarding for MeshCore observers.** No JVM is required.
 
 ## Why Rust? About 98.6% less memory in one installation
 
@@ -10,13 +10,13 @@ I compared 60 samples of `container_memory_working_set_bytes` per container at 3
 
 ## Upgrading from Java
 
-| Area | Available in v2.0 | Not carried over or changed |
+| Area | Available in v2.1 | Not carried over or changed |
 | --- | --- | --- |
-| MQTT input | RAW, JSON, SML, SML_HEX, TLS, per-field labels, device timestamps and state-to-number mapping | Retained snapshots are ignored by default; opt in with `retained: accept`. |
+| MQTT input | RAW, JSON, SML, SML_HEX, MESSAGE, TLS, per-field labels, device timestamps and state-to-number mapping | Retained snapshots are ignored by default; only numeric mappings can opt in with `retained: accept`. |
 | Electricity meters | [Linux serial SML](#serial-sml-on-linux) and SML over MQTT | No direct `tibber-pulse-http` or Pulse Bridge WebSocket client. Both old and new firmware need consideration for a future port. |
 | Modbus | Read-only TCP and UDP input registers (FC04) | Port now defaults to 502 instead of 509. Set it explicitly when migrating. |
-| Calculations | Scheduled sums, input expiry, strict or partial results; dummy input for testing | Only the documented seconds-based cron subset, not arbitrary Spring schedules. |
-| Outputs | Console, batched HTTP(S) `openmetrics` push and MQTT | MQTT sends plain decimals, latest pending value per topic, QoS 0, not retained. No durable replay. |
+| Calculations | Scheduled sums, RAM windows, input expiry, strict or partial results; dummy input for testing | Only the documented seconds-based cron subset, not arbitrary Spring schedules. |
+| Outputs | Console, batched HTTP(S) `openmetrics` push and MQTT | Plain MQTT metrics remain QoS 0, non-retained. JSON states and message forwarding use QoS 1. No durable replay. |
 | Victron | Standard Modbus and MQTT where applicable | No `victron-dbus`, `victron-dbus-gridmeter` or `victron-mqtt-gridmeter` adapters. Plain MQTT is not a drop-in replacement for their protocol. |
 | Web | Optional health probes, `/healthcheck` and operational `/metrics` | No Java web UI, `/metrics/sources` or `/rest/metrics/sources`. Operational metrics are not sensor readings. |
 
@@ -40,12 +40,12 @@ See [more examples](Examples.md). For development, install rustfmt and Clippy an
 ## Container images
 
 ```sh
-docker run --rm ghcr.io/micw/homedatabroker:2.0.0 --version
+docker run --rm ghcr.io/micw/homedatabroker:2.1.0 --version
 ```
 
-The Linux amd64 release is available as `2.0.0`, `2.0` and `latest`. **`latest` now selects Rust, not Java.** The historical `master` image tag is not updated by the Rust pipeline. For Java sources, see [legacy/java](https://github.com/micw/homedatabroker/tree/legacy/java). Pin a specific version or digest for production and retain the previous digest for rollback.
+The Linux amd64 release is available as `2.1.0`, `2.1` and `latest`. **`latest` now selects Rust, not Java.** The historical `master` image tag is not updated by the Rust pipeline. For Java sources, see [legacy/java](https://github.com/micw/homedatabroker/tree/legacy/java). Pin a specific version or digest for production and retain the previous digest for rollback.
 
-Pull requests to `master` and pushes to `rust/**` run checks without publishing. A successful `master` build publishes `sha-<full commit>` and the moving `rust` tag. To release, wait for that publication, then tag the same `master` commit with the package version prefixed by `v` (for example `v2.0` for `2.0.0`). Release tags promote the verified image without rebuilding. Publishing an image does not deploy it.
+Pull requests to `master` and pushes to `rust/**` run checks without publishing. A successful `master` build publishes `sha-<full commit>` and the moving `rust` tag. To release, wait for that publication, then tag the same `master` commit with the package version prefixed by `v` (for example `v2.1` for `2.1.0`). Release tags promote the verified image without rebuilding. Publishing an image does not deploy it.
 
 ## MQTT → VictoriaMetrics
 
@@ -158,9 +158,9 @@ Set an absolute device path, preferably a stable symlink. The port uses raw 8N1 
 
 Each valid telegram emits the same names, decimal values and units as the MQTT decoder, without a metric prefix or labels. Route `meter.powerTotal` or `meter.energyImportTotal` directly. Both CRCs must pass. After a broken transmission, the first complete, valid frame with readings wins, even if it is embedded in an unfinished frame. The source retries disconnected devices once a second. A connected but silent port is not proof of fresh data. See [ADR 0016](docs/adr/0016-serial-sml.md).
 
-## Ecowitt weather stations (after v2.0)
+## Ecowitt weather stations (since v2.1)
 
-Use a build containing the `ecowitt` source; the published v2.0 image predates it. No intermediate MQTT broker is required. Each source registers a POST path on an explicit IP and port. The broker binds once per address, even for multiple sources. Leave probes on a separate port.
+No intermediate MQTT broker is required. Each source registers a POST path on an explicit IP and port. The broker binds once per address, even for multiple sources. Leave probes on a separate port.
 
 ```yaml
 sources:
@@ -220,7 +220,7 @@ Each reference selects exactly one **unlabeled** `source.metric` before output m
 
 By default, missing or expired inputs contribute nothing and an entirely missing set produces `0`. With `requireAllInputs: true`, any missing input makes the result unavailable. This immediately replaces its previous value for downstream sums; neither HTTP nor console receives a fake zero. A sum not due retains its previous state. Due dependencies are calculated first, regardless of YAML order, without waiting for physical sources scheduled at the same time. Results use the calculation timestamp. Cycles and duplicate result IDs within a source are rejected. Limits: 256 sums, 256 terms per sum and 4096 references per plan. See [ADR 0013](docs/adr/0013-scheduled-sums.md).
 
-## RAM windows and retained JSON (after v2.0)
+## RAM windows and retained JSON (since v2.1)
 
 The [display example](tests/fixtures/display.yaml) uses two literal MQTT temperature subscriptions, one labeled Ecowitt station and one scheduled calculation. No MQTT subscription to the published topics, no database reads, no local data files. Start with an isolated broker: **the output owns and clears its retained topics**, including on a cold start or graceful shutdown.
 
@@ -247,7 +247,7 @@ Use the input's `mqttPort`, `mqttUsername` and `mqttPassword` conventions. Each 
 
 Unlike historical HTTP delivery, only the newest pending value per topic is kept, plus one attempted publish per output. `maxAge` defaults to 30s (integer ms/s/m, 1ms to 1440m). A pending value expires at that age since monotonic acquisition, not device time. An unavailable aggregate clears its pending value. Neither expiry nor invalidation sends a placeholder or clears existing retained broker state. Once a send starts it cannot be recalled. No replay of uncertain writes or guarantee of subscriber receipt. See [ADR 0014](docs/adr/0014-mqtt-output.md).
 
-## Forward MQTT messages and MeshCore observer status (after v2.0)
+## Forward MQTT messages and MeshCore observer status (since v2.1)
 
 Use [the MeshCore example](tests/fixtures/meshcore.yaml) for a one-way observer uplink. It is intentionally not runnable against a public broker. `validate` checks the plan offline; `run` checks mounted keys before connecting. For ordinary byte forwarding without MeshCore, omit `authentication` and `validate`, for example:
 
