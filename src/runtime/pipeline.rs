@@ -52,6 +52,11 @@ fn preflight(plan: &Plan) -> WorkerResult {
     {
         return Err("output IDs must be unique and nonempty");
     }
+    for source in &plan.sources {
+        if let crate::Source::Mqtt(mqtt) = &source.config {
+            mqtt.validate()?;
+        }
+    }
     crate::mqtt::state::validate(plan).map_err(|why| why.message)?;
     crate::mqtt::forward::validate(plan).map_err(|why| why.message)?;
     let mut routes = HashMap::new();
@@ -142,6 +147,24 @@ fn composed_plans_cannot_alias_observer_inputs() {
     assert!(preflight(&plan).is_err());
     plan.sources[1].id = "other".into();
     assert!(preflight(&plan).is_ok());
+
+    // A caller can use Config::decode directly, bypassing Loader::component.
+    use hdb_config::{Config, Cursor, Errors, yaml};
+    let node=yaml::parse("mqttHost: localhost\nsubscribe:\n- {topics: [a], extract: MESSAGE, message: packets}\n- {topics: [b], extract: MESSAGE, message: packets}").unwrap();
+    let mut errors = Errors::default();
+    let decoded = crate::mqtt::Mqtt::decode(
+        Cursor {
+            file: &fixture,
+            path: "test".into(),
+            node: &node,
+        },
+        &mut errors,
+    );
+    plan.sources[1].config = crate::Source::Mqtt(errors.finish(decoded).unwrap().unwrap());
+    assert_eq!(
+        preflight(&plan),
+        Err("duplicate MQTT message name within source")
+    );
 }
 
 /// Start only after the entire local plan and all generator parameters check out.

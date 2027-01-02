@@ -26,7 +26,7 @@ struct Message {
 
 enum Delivery {
     Data(Message),
-    Offline,
+    Offline(Instant),
 }
 
 struct Flight {
@@ -69,11 +69,11 @@ impl Queue {
         {
             self.expire();
             self.pending = false;
-            return Some(
-                self.latest
-                    .clone()
-                    .map_or(Delivery::Offline, Delivery::Data),
-            );
+            return self
+                .latest
+                .clone()
+                .map(Delivery::Data)
+                .or_else(|| self.expired_at.map(Delivery::Offline));
         }
         self.events.pop_front().map(Delivery::Data)
     }
@@ -319,7 +319,7 @@ impl Session {
                                 return Ok(());
                             }
                             sent_offline = true;
-                            Delivery::Offline
+                            Delivery::Offline(Instant::now())
                         }
                         None => break,
                     };
@@ -328,14 +328,9 @@ impl Session {
                             let route = &self.target.routes[m.route];
                             (&route.topic, m.payload, m.received, route.expiry.is_some())
                         }
-                        Delivery::Offline => {
+                        Delivery::Offline(received) => {
                             let will = self.target.will.as_ref().ok_or(())?;
-                            (
-                                &will.topic,
-                                Bytes::from(will.payload()),
-                                Instant::now(),
-                                true,
-                            )
+                            (&will.topic, Bytes::from(will.payload()), received, true)
                         }
                     };
                     prefer_event = retained;
@@ -463,7 +458,10 @@ mod tests {
             (1, 42, Duration::from_secs(3))
         );
         let mut q = stats.lock();
-        assert!(matches!(q.next(1, false, false), Some(Delivery::Offline)));
+        let Some(Delivery::Offline(received)) = q.next(1, false, false) else {
+            panic!("missing fallback");
+        };
+        assert_eq!(received.elapsed(), age);
         assert!(q.next(1, false, false).is_none());
         assert_eq!(q.counts.expired_samples, 1);
     }
