@@ -290,6 +290,7 @@ python3 -B tests/publish.py
 python3 -B tests/display.py
 python3 -B tests/state_slow.py
 python3 -B tests/forward.py
+python3 -B tests/forward_pressure.py
 python3 -B tests/forward_tls.py
 python3 tests/tls.py --mqtt
 python3 -B tests/victoria.py /path/to/victoria-metrics-prod target/debug/homedatabroker

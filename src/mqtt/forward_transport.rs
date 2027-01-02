@@ -44,15 +44,15 @@ struct Queue {
     expires: Option<Instant>,
     // Pending with no latest value denotes an expired observation, not startup.
     pending: bool,
-    expired: bool,
+    expired_at: Option<Instant>,
+    fallback_bytes: usize,
 }
 
 impl Queue {
     fn expire(&mut self) {
         if self.expires.is_some_and(|at| at <= Instant::now()) {
             self.latest = None;
-            self.expires = None;
-            self.expired = true;
+            self.expired_at = self.expires.take();
             self.pending = true;
             self.counts.expired_samples = self.counts.expired_samples.saturating_add(1);
         }
@@ -90,7 +90,7 @@ impl Queue {
             .saturating_add(self.flights.len() as u64);
         self.events.clear();
         self.flights.clear();
-        self.pending = self.latest.is_some() || self.expired;
+        self.pending = self.latest.is_some() || self.expired_at.is_some();
     }
 }
 
@@ -110,6 +110,13 @@ impl Stats {
             s.queued_samples += 1;
             s.pending_bytes += item.payload.len();
             age = age.max(item.received.elapsed());
+        }
+        if q.pending
+            && let Some(since) = q.expired_at
+        {
+            s.queued_samples += 1;
+            s.pending_bytes += q.fallback_bytes;
+            age = age.max(since.elapsed());
         }
         for item in &q.flights {
             s.in_flight_samples += 1;
@@ -145,7 +152,7 @@ impl Sender {
             q.expires = Some(message.received + ttl);
             q.latest = Some(message);
             q.pending = true;
-            q.expired = false;
+            q.expired_at = None;
         } else if !q.counts.mqtt_connected || q.events.len() + q.flights.len() >= self.capacity {
             q.counts.dropped_samples = q.counts.dropped_samples.saturating_add(1);
             q.counts.dropped_batches = q.counts.dropped_batches.saturating_add(1);
@@ -159,6 +166,7 @@ impl Sender {
 }
 
 pub(crate) struct Session {
+    renewal: Option<Duration>,
     target: Target,
     stats: Stats,
     changed: watch::Receiver<()>,
@@ -167,6 +175,9 @@ pub(crate) struct Session {
 pub(crate) fn channel(target: Target) -> (Sender, Session, Stats) {
     let (tx, rx) = watch::channel(());
     let stats = Stats::default();
+    if let Some(will) = &target.will {
+        stats.lock().fallback_bytes = will.payload().len();
+    }
     let sender = Sender {
         stats: stats.clone(),
         changed: tx,
@@ -178,6 +189,7 @@ pub(crate) fn channel(target: Target) -> (Sender, Session, Stats) {
         capacity: target.max_in_flight,
     };
     let session = Session {
+        renewal: target.renewal(),
         target,
         stats: stats.clone(),
         changed: rx,
@@ -191,6 +203,8 @@ impl Drop for Session {
         q.disconnected();
         q.latest = None;
         q.expires = None;
+        q.expired_at = None;
+        q.pending = false;
     }
 }
 
@@ -278,7 +292,7 @@ impl Session {
     }
 
     async fn forward(&mut self, client: &AsyncClient) -> Result<(), ()> {
-        let renew = self.target.renewal().map(|ttl| Instant::now() + ttl);
+        let renew = self.renewal.map(|ttl| Instant::now() + ttl);
         let mut tickets = VecDeque::new();
         let mut sent_offline = false;
         let mut prefer_event = false;
@@ -299,7 +313,9 @@ impl Session {
                     ) {
                         Some(delivery) => delivery,
                         None if (stopping || rotating) && tickets.is_empty() => {
-                            if !stopping || sent_offline || self.target.will.is_none() {
+                            // A clean rotation suppresses the broker Will too. The next
+                            // handshake may fail, so never leave retained online behind.
+                            if sent_offline || self.target.will.is_none() {
                                 return Ok(());
                             }
                             sent_offline = true;
@@ -438,17 +454,21 @@ mod tests {
             Some(Delivery::Data(_))
         ));
         time::advance(Duration::from_secs(1)).await;
+        stats.lock().fallback_bytes = 42;
+        stats.lock().expire();
+        time::advance(Duration::from_secs(3)).await;
+        let (snapshot, age) = stats.telemetry();
+        assert_eq!(
+            (snapshot.queued_batches, snapshot.pending_bytes, age),
+            (1, 42, Duration::from_secs(3))
+        );
         let mut q = stats.lock();
-        q.expire();
         assert!(matches!(q.next(1, false, false), Some(Delivery::Offline)));
         assert!(q.next(1, false, false).is_none());
         assert_eq!(q.counts.expired_samples, 1);
     }
 
-    #[tokio::test]
-    async fn unacked_events_are_lost_but_state_ages_across_sessions() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+    async fn setup(port: u16) -> (Sender, Session, Stats) {
         let node = yaml::parse(&format!(
             r#"mqttHost: 127.0.0.1
 mqttPort: {port}
@@ -469,7 +489,43 @@ forward:
         let target = Target::decode_fields(cursor.fields(&mut errors).unwrap(), &mut errors);
         let mut target = errors.finish(target).unwrap().unwrap();
         target.prepare().await.unwrap();
-        let (tx, session, stats) = channel(target);
+        channel(target)
+    }
+
+    #[tokio::test]
+    async fn renewal_invalidates_upstream_before_a_failed_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut session, stats) = setup(listener.local_addr().unwrap().port()).await;
+        session.renewal = Some(Duration::from_secs(2));
+        tx.send(1, Bytes::from_static(b"online"));
+        let task = tokio::spawn(session.run(Health::default().register()));
+        time::timeout(Duration::from_secs(12), async {
+            let mut socket = connect(&listener).await;
+            publish(&mut socket, b's', b"online", true).await;
+            while stats.telemetry().0.accepted_samples == 0 {
+                tokio::task::yield_now().await;
+            }
+            time::pause();
+            time::advance(Duration::from_secs(2)).await;
+            time::resume();
+            publish(&mut socket, b's', br#"{"state":"off"}"#, true).await;
+            assert_eq!(socket.read_u16().await.unwrap(), 0xe000);
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 0x10);
+            // No CONNACK for the replacement session.
+            assert_eq!(stats.telemetry().0.accepted_samples, 2);
+            assert!(!stats.telemetry().0.mqtt_connected);
+            drop(tx);
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unacked_events_are_lost_but_state_ages_across_sessions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, session, stats) = setup(listener.local_addr().unwrap().port()).await;
         tx.send(0, Bytes::from_static(b"before"));
         tx.send(1, Bytes::from_static(b"old"));
         tx.send(1, Bytes::from_static(b"current"));

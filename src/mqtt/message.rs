@@ -1,11 +1,10 @@
 //! MESSAGE is a separate, byte-preserving path. Validation never rewrites an event.
-use super::{Extract, Filter, Level, Mqtt, Retained, Subscription};
-use crate::runtime::metrics::Source;
-use bytes::Bytes;
+use super::{Extract, Filter, Level, Retained, Subscription};
 use hdb_config::{Config, Cursor, Errors, Fields, Record};
-use rumqttc::{Publish, QoS};
+use rumqttc::QoS;
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
+use std::collections::BTreeMap;
 
 const MAX_BYTES: usize = 8192;
 
@@ -116,7 +115,7 @@ impl Mapping {
             .map(|v| (v.kind.as_str(), v.origin.as_str()))
     }
 
-    fn accepts(&self, payload: &[u8]) -> bool {
+    pub(super) fn accepts(&self, payload: &[u8]) -> bool {
         if payload.len() > self.max_bytes {
             return false;
         }
@@ -140,8 +139,8 @@ impl Mapping {
                     })
                     && (body["direction"] == "rx"
                         || (body["direction"] == "tx"
-                            && (body["packet_type"].as_f64() == Some(4.0)
-                                || body["packet_type"] == "4")))
+                            && (body["packet_type"] == "4"
+                                || (body["packet_type"].is_number() && exact_four(payload)))))
             }
             _ => false,
         }
@@ -196,39 +195,30 @@ impl<'de> Visitor<'de> for UniqueVisitor {
     }
 }
 
-impl Mqtt {
-    pub(super) fn messages(
-        &self,
-        source: &str,
-        publish: &Publish,
-        stats: &Source,
-        forward: &mut impl FnMut(&str, &str, Bytes),
-    ) {
-        if publish.retain {
-            return;
-        }
-        for subscription in &self.subscribe {
-            let Some(message) = &subscription.message else {
-                continue;
-            };
-            if !matches!(subscription.topics.as_slice(), [Filter(topic)] if topic.as_bytes() == publish.topic.as_ref())
-            {
-                continue;
-            }
-            if message.accepts(&publish.payload) {
-                stats.message();
-                forward(source, &message.name, publish.payload.clone());
-            } else {
-                stats.packet(true, false);
-            }
-        }
-    }
+// Unique has checked the bounded document, but its f64 can round a nearby
+// decimal to four. Compare the original coefficient and exponent instead.
+fn exact_four(payload: &[u8]) -> bool {
+    let Ok(fields) = serde_json::from_slice::<BTreeMap<String, &RawValue>>(payload) else {
+        return false;
+    };
+    let Some(number) = fields.get("packet_type") else {
+        return false;
+    };
+    let text = number.get();
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let fraction = mantissa.split_once('.').map_or(0, |(_, part)| part.len());
+    let digits = mantissa.replace('.', "");
+    let trailing = digits.len() - digits.trim_end_matches('0').len();
+    digits.trim_matches('0') == "4"
+        && exponent.parse::<isize>().ok() == Some(fraction as isize - trailing as isize)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mqtt::tests::config;
+    use crate::mqtt::{Mqtt, tests::config};
+    use crate::runtime::metrics::Source;
+    use rumqttc::Publish;
     use std::path::Path;
 
     const ID: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -309,7 +299,7 @@ mod tests {
             let mut publish = Publish::new(topic.to_owned(), QoS::AtMostOnce, bytes);
             publish.retain = retain;
             let mut out = vec![];
-            mqtt.messages("test", &publish, &stats, &mut |source, name, payload| {
+            mqtt.dispatch("test", &publish, &stats, &mut |source, name, payload| {
                 assert_eq!(source, "test");
                 assert_eq!(payload, publish.payload);
                 out.push(name.to_owned());
@@ -320,19 +310,37 @@ mod tests {
         assert_eq!(dispatch("a", false, vec![0xff]), ["bytes", "small"]);
         assert!(dispatch("a", true, vec![1]).is_empty());
         assert!(dispatch("a/b", false, vec![1]).is_empty());
-        assert_eq!(stats.decode_errors(), 0);
+        // Both live packets failed numeric decoding but still reached both messages.
+        assert_eq!(stats.decode_errors(), 2);
         assert_eq!(dispatch("a", false, vec![0; MAX_BYTES]), ["bytes"]);
-        assert_eq!(stats.decode_errors(), 1);
-        assert!(dispatch("a", false, vec![0; MAX_BYTES + 1]).is_empty());
         assert_eq!(stats.decode_errors(), 3);
+        // Two MESSAGE limits and numeric decoding fail on the same publication.
+        assert!(dispatch("a", false, vec![0; MAX_BYTES + 1]).is_empty());
+        assert_eq!(stats.decode_errors(), 4);
         let publish = Publish::new("a", QoS::AtMostOnce, "123");
-        assert_eq!(
-            mqtt.acquisition("test", &publish)
-                .unwrap()
-                .measurements
-                .len(),
-            1
+        let batch = mqtt
+            .dispatch("test", &publish, &stats, &mut |_, name, _| {
+                assert_eq!(name, "bytes");
+            })
+            .unwrap();
+        assert_eq!(batch.measurements.len(), 1);
+        assert_eq!(stats.decode_errors(), 5); // Only the small message failed.
+    }
+
+    #[test]
+    fn multiple_message_failures_count_once_with_or_without_numeric_failure() {
+        let mqtt = config(
+            "- {topics: [a], extract: MESSAGE, message: x, maxPayloadBytes: 1}\n- {topics: [a], extract: MESSAGE, message: y, maxPayloadBytes: 2}\n- {topics: [a], metric: meter}",
         );
+        let stats = Source::default();
+        for (text, expected_errors, has_batch) in [("123", 1, true), ("bad", 2, false)] {
+            let publish = Publish::new("a", QoS::AtMostOnce, text);
+            let batch = mqtt.dispatch("test", &publish, &stats, &mut |_, _, _| {
+                panic!("oversized message was forwarded")
+            });
+            assert_eq!(batch.is_some(), has_batch);
+            assert_eq!(stats.decode_errors(), expected_errors);
+        }
     }
 
     #[test]
@@ -354,6 +362,16 @@ mod tests {
         assert!(!packet.accepts(tx.as_bytes()));
         for (typ, ok) in [
             ("4", true),
+            ("4.0", true),
+            ("4e0", true),
+            ("40.00e-1", true),
+            ("0.0040E+3", true),
+            ("4.000000000000000001", false),
+            ("3.999999999999999999", false),
+            ("40e0", false),
+            (r#"4,"packet_\u0074ype":4"#, false),
+            (r#"4,"unknown":[{"k":1,"k":1}]"#, false),
+            (r#""4.0""#, false),
             (r#""4""#, true),
             ("3", false),
             ("[4]", false),
@@ -389,7 +407,7 @@ mod tests {
         let original = format!(" \n{online}\n");
         let publish = Publish::new("b", QoS::AtMostOnce, original.clone());
         let mut forwarded = None;
-        mqtt.messages(
+        mqtt.dispatch(
             "s",
             &publish,
             &Source::default(),

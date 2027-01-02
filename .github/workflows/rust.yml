@@ -57,6 +57,7 @@ jobs:
           /usr/bin/python3 -B tests/display.py
           /usr/bin/python3 -B tests/state_slow.py
           /usr/bin/python3 -B tests/forward.py
+          /usr/bin/python3 -B tests/forward_pressure.py
           /usr/bin/python3 -B tests/forward_tls.py
           /usr/bin/python3 tests/tls.py --mqtt
       - name: Build and verify the image on non-publishing branches

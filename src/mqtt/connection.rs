@@ -34,13 +34,17 @@ impl Broker {
                 .map_err(|_| "cannot load MQTT TLS roots")?;
             options.set_transport(transport);
         }
+        self.apply_credentials(&mut options);
+        Ok(options)
+    }
+
+    pub(super) fn apply_credentials(&self, options: &mut MqttOptions) {
         if let (Some(user), Some(password)) = (&self.mqtt_username, &self.mqtt_password)
             && !crate::java_blank(user)
             && !crate::java_blank(password)
         {
             options.set_credentials(user, password.clone());
         }
-        Ok(options)
     }
 }
 
@@ -134,12 +138,10 @@ pub(crate) async fn run_observed(
                     backoff = INITIAL;
                 }
                 Event::Incoming(Incoming::Publish(publish)) => {
-                    source
-                        .config
-                        .messages(&source.id, &publish, &stats, &mut forward);
-                    if let Some(batch) = source
-                        .config
-                        .observed_acquisition(&source.id, &publish, &stats)
+                    if let Some(batch) =
+                        source
+                            .config
+                            .dispatch(&source.id, &publish, &stats, &mut forward)
                     {
                         stats.measurements(batch.measurements.len());
                         emit(batch)?;

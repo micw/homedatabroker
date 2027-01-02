@@ -41,14 +41,14 @@ fn literal(f: &mut Fields<'_>, errors: &mut Errors) -> Option<String> {
     }
     Some(value)
 }
-fn delivery(f: &mut Fields<'_>, errors: &mut Errors, retained: bool) {
+fn delivery(f: &mut Fields<'_>, errors: &mut Errors, retained: Option<bool>) {
     let at = f.location("qos");
     if f.read::<String>("qos", errors).is_some_and(|q| q != "1") {
         at.error(errors, "forwarding requires qos: 1");
     }
     let at = f.location("retain");
-    if f.read::<bool>("retain", errors)
-        .is_some_and(|r| r != retained)
+    if let Some((actual, expected)) = f.read::<bool>("retain", errors).zip(retained)
+        && actual != expected
     {
         at.error(
             errors,
@@ -62,28 +62,35 @@ impl Config for Route {
         let source = f.non_empty("source", errors);
         let topic = literal(&mut f, errors);
         let at = f.location("delivery");
-        let expiry = match f.read::<String>("delivery", errors)?.as_str() {
-            "event" => None,
-            "state" => {
-                let fallback = f.location("onExpire");
-                if f.read::<String>("onExpire", errors)
-                    .is_some_and(|s| s != "lastWill")
-                {
-                    fallback.error(errors, "expected lastWill");
-                }
-                Some(f.read::<super::publish::MaxAge>("expireAfter", errors)?.0)
-            }
-            _ => {
+        let state = match f.read::<String>("delivery", errors).as_deref() {
+            Some("event") => Some(false),
+            Some("state") => Some(true),
+            Some(_) => {
                 at.error(errors, "expected event or state");
-                return None;
+                None
             }
+            None => None,
         };
-        delivery(&mut f, errors, expiry.is_some());
+        // If delivery failed, check present state fields without requiring them.
+        if state.unwrap_or_else(|| f.contains("onExpire")) {
+            let fallback = f.location("onExpire");
+            if f.read::<String>("onExpire", errors)
+                .is_some_and(|s| s != "lastWill")
+            {
+                fallback.error(errors, "expected lastWill");
+            }
+        }
+        let expiry = if state.unwrap_or_else(|| f.contains("expireAfter")) {
+            f.read::<super::publish::MaxAge>("expireAfter", errors)
+        } else {
+            None
+        };
+        delivery(&mut f, errors, state);
         f.finish(errors);
         Some(Self {
             source: source?,
             topic: topic?,
-            expiry,
+            expiry: if state? { Some(expiry?.0) } else { None },
         })
     }
 }
@@ -94,7 +101,10 @@ pub(super) struct Will {
 }
 impl Will {
     pub(super) fn payload(&self) -> Vec<u8> {
-        let mut fields = self.body.clone();
+        Self::encode(&self.body)
+    }
+    fn encode(body: &BTreeMap<String, String>) -> Vec<u8> {
+        let mut fields = body.clone();
         for value in fields.values_mut() {
             if value == "$(NOW)" {
                 *value = format!("{:.3}", jiff::Timestamp::now());
@@ -108,20 +118,16 @@ impl Config for Will {
     fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
         let mut f = c.fields(errors)?;
         let topic = literal(&mut f, errors);
-        delivery(&mut f, errors, true);
+        delivery(&mut f, errors, Some(true));
         let at = f.location("payload");
         let body = f.read::<BTreeMap<String, String>>("payload", errors);
         f.finish(errors);
-        let will = Self {
-            topic: topic?,
-            body: body?,
-        };
-        if !(1..=32).contains(&will.body.len())
-            || will
-                .body
+        let body = body?;
+        if !(1..=32).contains(&body.len())
+            || body
                 .iter()
                 .any(|(k, v)| k.trim().is_empty() || k.len() > 64 || v.len() > 1024)
-            || will.payload().len() > 8192
+            || Self::encode(&body).len() > 8192
         {
             at.error(
                 errors,
@@ -129,7 +135,25 @@ impl Config for Will {
             );
             return None;
         }
-        Some(will)
+        Some(Self {
+            topic: topic?,
+            body,
+        })
+    }
+}
+
+struct KeyFile(PathBuf);
+impl Config for KeyFile {
+    fn decode(c: Cursor<'_>, errors: &mut Errors) -> Option<Self> {
+        let path = PathBuf::from(c.scalar(errors)?);
+        if !path.is_absolute() {
+            c.error(
+                errors,
+                "expected an absolute path to a mounted identity file",
+            );
+            return None;
+        }
+        Some(Self(path))
     }
 }
 
@@ -148,7 +172,11 @@ impl Config for Auth {
             at.error(errors, "expected meshcore");
         }
         let at = f.location("publicKey");
-        let public = f.non_empty::<String>("publicKey", errors)?;
+        let public = f.non_empty::<String>("publicKey", errors);
+        let private_file = f.read::<KeyFile>("privateKeyFile", errors);
+        let public_file = f.read::<Option<KeyFile>>("publicKeyFile", errors);
+        f.finish(errors);
+        let public = public?;
         if public.len() != 64
             || !public
                 .bytes()
@@ -159,35 +187,25 @@ impl Config for Auth {
                 "expected an uppercase hexadecimal observer ID (64 digits)",
             );
         }
-        let at = f.location("privateKeyFile");
-        let private_file = PathBuf::from(f.non_empty::<String>("privateKeyFile", errors)?);
-        let public_file = f
-            .read::<Option<String>>("publicKeyFile", errors)?
-            .map(PathBuf::from);
-        if !private_file.is_absolute() || public_file.as_ref().is_some_and(|p| !p.is_absolute()) {
-            at.error(errors, "expected absolute paths to mounted identity files");
-        }
-        f.finish(errors);
         Some(Self {
             public,
-            private_file,
-            public_file,
+            private_file: private_file?.0,
+            public_file: public_file?.map(|p| p.0),
         })
     }
 }
 
-fn ws_url(broker: &Broker, path: &str) -> Option<String> {
-    if !broker.mqtt_tls
-        || !path.starts_with('/')
-        || path.starts_with("//")
-        || path.len() > 1024
-        || !path
+fn valid_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && path.len() <= 1024
+        && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
-        || path.split('/').any(|p| matches!(p, "." | ".."))
-    {
-        return None;
-    }
+        && !path.split('/').any(|p| matches!(p, "." | ".."))
+}
+
+fn ws_url(broker: &Broker, path: &str) -> Option<String> {
     let host = &broker.mqtt_host;
     let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("[{host}]")
@@ -202,72 +220,96 @@ fn ws_url(broker: &Broker, path: &str) -> Option<String> {
 }
 impl Record for Target {
     fn decode_fields(mut f: Fields<'_>, errors: &mut Errors) -> Option<Self> {
-        let at = f.location("mqttHost");
-        let mut broker = Broker::read(&mut f, errors)?;
-        if let Err(why) = broker.validate() {
-            at.error(errors, why);
-        }
+        let host = f.location("mqttHost");
+        let tls = f.location("mqttTls");
+        let broker = Broker::read(&mut f, errors);
         let at = f.location("mqttClientId");
-        let client_id = f.read::<Option<String>>("mqttClientId", errors)?;
-        if client_id.as_ref().is_some_and(|s| {
-            s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control)
-        }) {
+        let client_id = f.read::<Option<String>>("mqttClientId", errors);
+        if client_id
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|s| {
+                s.trim().is_empty() || s.len() > 128 || s.chars().any(char::is_control)
+            })
+        {
             at.error(errors, "expected a nonblank MQTT client ID up to 128 bytes");
         }
-        let at = f.location("mqttTransport");
+        let transport = f.location("mqttTransport");
         let websocket = match f
-            .read::<Option<String>>("mqttTransport", errors)?
+            .read_or::<String>("mqttTransport", errors, || "tcp".into())
             .as_deref()
         {
-            Some("websocket") => {
-                broker.mqtt_port.get_or_insert(super::Port(443));
-                let path = f.read_or("mqttPath", errors, || "/".to_owned())?;
-                let url = ws_url(&broker, &path);
-                if url.is_none() {
-                    at.error(
-                        errors,
-                        "websocket requires mqttTls: true and a simple absolute path",
-                    );
-                }
-                url
+            Some("websocket") => Some(true),
+            Some("tcp") => Some(false),
+            Some(_) => {
+                transport.error(errors, "expected tcp or websocket");
+                None
             }
-            Some("tcp") | None => None,
-            _ => {
-                at.error(errors, "expected tcp or websocket");
-                return None;
-            }
+            None => None,
         };
-        let at = f.location("authentication");
-        let authentication = f.read::<Option<Auth>>("authentication", errors)?;
-        if authentication.is_some()
-            && (websocket.is_none()
-                || broker.mqtt_username.is_some()
-                || broker.mqtt_password.is_some()
-                || broker.mqtt_host.ends_with('.')
-                || broker.mqtt_host.parse::<std::net::IpAddr>().is_ok())
-        {
-            at.error(
-                errors,
-                "MeshCore requires a DNS host, verified WSS and no static credentials",
-            );
-        }
+        let path_at = f.location("mqttPath");
+        let path = if websocket != Some(false) {
+            f.read_or("mqttPath", errors, || "/".to_owned())
+                .filter(|path| {
+                    if valid_path(path) {
+                        return true;
+                    }
+                    path_at.error(errors, "expected a simple absolute websocket path");
+                    false
+                })
+        } else {
+            None
+        };
+        let auth_at = f.location("authentication");
+        let authentication = f.read::<Option<Auth>>("authentication", errors);
         let at = f.location("maxInFlight");
         let limit = f
-            .read_or::<String>("maxInFlight", errors, || "32".into())?
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (1..=32).contains(n));
-        if limit.is_none() {
-            at.error(errors, "expected 1 to 32 outstanding events");
-        }
+            .read_or::<String>("maxInFlight", errors, || "32".into())
+            .and_then(|text| {
+                let limit = text.parse::<usize>().ok().filter(|n| (1..=32).contains(n));
+                if limit.is_none() {
+                    at.error(errors, "expected 1 to 32 outstanding events");
+                }
+                limit
+            });
         let will = f.read("lastWill", errors);
         let at = f.location("forward");
         let routes = f.non_empty::<Vec<Route>>("forward", errors);
         f.finish(errors);
-        let routes = routes?;
-        if routes.len() > 32 {
+        if routes.as_ref().is_some_and(|routes| routes.len() > 32) {
             at.error(errors, "expected at most 32 forward rules per output");
         }
+        let mut broker = broker?;
+        if websocket == Some(true) && !broker.mqtt_tls {
+            tls.error(errors, "websocket requires mqttTls: true");
+        }
+        if let Err(why) = broker.validate() {
+            host.error(errors, why);
+            return None;
+        }
+        if matches!(authentication, Some(Some(_))) {
+            if websocket == Some(false) {
+                transport.error(errors, "MeshCore requires websocket transport");
+            }
+            if broker.mqtt_username.is_some() || broker.mqtt_password.is_some() {
+                auth_at.error(errors, "MeshCore forbids static credentials");
+            }
+            if broker.mqtt_host.ends_with('.')
+                || broker.mqtt_host.parse::<std::net::IpAddr>().is_ok()
+            {
+                host.error(errors, "MeshCore requires a DNS host");
+            }
+        }
+        let websocket = if websocket? {
+            broker.mqtt_port.get_or_insert(super::Port(443));
+            let url = ws_url(&broker, &path?);
+            if url.is_none() {
+                path_at.error(errors, "invalid websocket URL");
+            }
+            url
+        } else {
+            None
+        };
         let site = Diagnostic {
             file: at.file.into(),
             line: at.node.line,
@@ -277,11 +319,11 @@ impl Record for Target {
         };
         Some(Self {
             broker,
-            client_id,
+            client_id: client_id?,
             websocket,
-            authentication,
+            authentication: authentication?,
             prepared: None,
-            routes,
+            routes: routes?,
             max_in_flight: limit?,
             will: will?,
             site,
@@ -332,9 +374,7 @@ impl Target {
             opts.set_keep_alive(10)
                 .set_max_packet_size(MAX_PACKET - 5, MAX_PACKET)
                 .set_read_batch_size(1);
-            if let (Some(u), Some(p)) = (&self.broker.mqtt_username, &self.broker.mqtt_password) {
-                opts.set_credentials(u.clone(), p.clone());
-            }
+            self.broker.apply_credentials(&mut opts);
             opts
         } else {
             self.broker.options().await?

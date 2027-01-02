@@ -53,7 +53,7 @@ impl Config for MaxAge {
                 return Some(Self(Duration::from_millis(ms)));
             }
         }
-        c.error(errors, "expected maxAge from 1ms to 1440m (ms, s or m)");
+        c.error(errors, "expected a duration from 1ms to 1440m (ms, s or m)");
         None
     }
 }

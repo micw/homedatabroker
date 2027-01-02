@@ -481,11 +481,22 @@ impl Mqtt {
         self.observed_acquisition(source, publish, &Source::default())
     }
 
+    #[cfg(test)]
     pub(super) fn observed_acquisition(
         &self,
         source: &str,
         publish: &Publish,
         stats: &Source,
+    ) -> Option<MeasurementBatch> {
+        self.dispatch(source, publish, stats, &mut |_, _, _| {})
+    }
+
+    pub(super) fn dispatch(
+        &self,
+        source: &str,
+        publish: &Publish,
+        stats: &Source,
+        forward: &mut impl FnMut(&str, &str, bytes::Bytes),
     ) -> Option<MeasurementBatch> {
         let received_at = Instant::now();
         let timestamp = SystemTime::now();
@@ -495,19 +506,36 @@ impl Mqtt {
         }
         let topic = std::str::from_utf8(&publish.topic).ok()?;
         let levels: Vec<_> = topic.split('/').collect();
-        let mappings: Vec<_> = self
-            .subscribe
-            .iter()
-            .filter(|s| s.message.is_none())
-            .filter(|s| !publish.retain || matches!(s.retained, Retained::Accept))
-            .filter(|s| s.topics.iter().any(|Filter(f)| matches(f, &levels)))
-            .collect();
+        let mut decode_error = false;
+        let mut mappings = Vec::new();
+        for subscription in &self.subscribe {
+            if publish.retain && !matches!(subscription.retained, Retained::Accept) {
+                continue;
+            }
+            if !subscription
+                .topics
+                .iter()
+                .any(|Filter(f)| matches(f, &levels))
+            {
+                continue;
+            }
+            if let Some(message) = &subscription.message {
+                if message.accepts(&publish.payload) {
+                    stats.message();
+                    forward(source, &message.name, publish.payload.clone());
+                } else {
+                    decode_error = true;
+                }
+            } else {
+                mappings.push(subscription);
+            }
+        }
         let matches = |kind| mappings.iter().any(|s| s.extract == kind);
         let payload = std::str::from_utf8(&publish.payload).ok();
         let fields = payload
             .filter(|_| matches(Extract::Json))
             .and_then(json::Fields::parse);
-        let mut decode_error = (matches(Extract::Raw) && payload.is_none())
+        decode_error |= (matches(Extract::Raw) && payload.is_none())
             || (matches(Extract::Json) && fields.is_none());
         let mut decode = |kind| {
             if matches(kind) {

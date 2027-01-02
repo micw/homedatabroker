@@ -34,7 +34,24 @@ fn preflight(plan: &Plan) -> WorkerResult {
     if plan.sources.len() > 32 || plan.outputs.len() > 8 {
         return Err("test pipeline supports at most 32 sources and 8 outputs");
     }
-    // A caller can compose or modify a public Plan after loading it.
+    // A caller can compose or modify a public Plan after loading it. Never
+    // allow an unvalidated source to alias a validated source.message route.
+    let mut ids = std::collections::HashSet::new();
+    if plan
+        .sources
+        .iter()
+        .any(|s| s.id.is_empty() || s.id.contains('.') || !ids.insert(&s.id))
+    {
+        return Err("source IDs must be unique, nonempty and contain no dots");
+    }
+    ids.clear();
+    if plan
+        .outputs
+        .iter()
+        .any(|o| o.id.is_empty() || !ids.insert(&o.id))
+    {
+        return Err("output IDs must be unique and nonempty");
+    }
     crate::mqtt::state::validate(plan).map_err(|why| why.message)?;
     crate::mqtt::forward::validate(plan).map_err(|why| why.message)?;
     let mut routes = HashMap::new();
@@ -110,6 +127,21 @@ fn preflight(plan: &Plan) -> WorkerResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn composed_plans_cannot_alias_observer_inputs() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meshcore.yaml");
+    let mut plan = crate::load(&fixture).unwrap();
+    assert!(preflight(&plan).is_ok());
+    let other = crate::load(&fixture).unwrap().sources.remove(0);
+    plan.sources.push(other);
+    assert!(preflight(&plan).is_err());
+    plan.sources[1].id = "observer.extra".into();
+    assert!(preflight(&plan).is_err());
+    plan.sources[1].id = "other".into();
+    assert!(preflight(&plan).is_ok());
 }
 
 /// Start only after the entire local plan and all generator parameters check out.

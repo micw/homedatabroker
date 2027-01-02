@@ -30,6 +30,7 @@ EXPANDED = ('307C83864F2833CB427A2EF1C00A013CFDFF2768D980C0A3A520F006904DE94F'
             '9B4F0AFE280B746A778684E75442502057B7473A03F08F96F5A38E9287E01F8F')
 OTHER = '3D4017C3E843895A92B70AA74D1B7EBC9C982CCF2EC4968CC0CD55F12AF4660C'
 KEY = Path('synthetic-identity.key')
+PUBLIC_FILE = Path('synthetic-identity.pub')
 CONFIG = Path('test.yaml')
 SOURCE = f'meshcore/{PUBLIC}'
 TARGET = f'meshcore/LEJ/{PUBLIC}'
@@ -98,8 +99,15 @@ def redacted(log):
 def preflight(binary, listener):
     with socket.create_server((tls.HOST, 0)) as source:
         text = config(source.getsockname()[1], listener.getsockname()[1])
-        for case, key in [('missing', None), ('malformed', MALFORMED), ('mismatch', EXPANDED)]:
-            CONFIG.write_text(text.replace(PUBLIC, OTHER) if case == 'mismatch' else text)
+        for case, key in [('missing', None), ('malformed', MALFORMED), ('mismatch', EXPANDED),
+                          ('missing public', EXPANDED), ('wrong public', EXPANDED)]:
+            candidate = text.replace(PUBLIC, OTHER) if case == 'mismatch' else text
+            if case.endswith('public'):
+                candidate = candidate.replace('      privateKeyFile:',
+                    f'      publicKeyFile: {json.dumps(str(PUBLIC_FILE.resolve()))}\n      privateKeyFile:')
+            if case == 'wrong public':
+                PUBLIC_FILE.write_text(OTHER + '\n')
+            CONFIG.write_text(candidate)
             if key:
                 KEY.write_text(key + '\n')
             for command, expected in [('validate', 0), ('run', 1)]:
@@ -224,8 +232,10 @@ def forward(peer, child, port, started):
         wire = packets(stream)
         connect(next(wire), started)
         peer.sendall(b'\x82\x04\x20\x02\x00\x00')  # binary CONNACK
-        for name, fields in [('packets', dict(type='PACKET', direction='rx', raw='1234')),
-                             ('status', dict(status='online'))]:
+        # Submit state first: if CONNACK is still being processed it will be
+        # sent on admission. Its receipt proves event admission is open.
+        for name, fields in [('status', dict(status='online')),
+                             ('packets', dict(type='PACKET', direction='rx', raw='1234'))]:
             payload = json.dumps(dict(origin_id=PUBLIC, origin='synthetic-observation', **fields))
             tls.run('mosquitto_pub', '-h', tls.HOST, '-p', str(port), '-t', f'{SOURCE}/{name}', '-m', payload)
             publication(peer, next(wire), name, payload.encode())
@@ -260,6 +270,19 @@ def logged(text):
 def check(binary, context, listener, port, trusted):
     started = time()
     with application(binary, 'trusted.pem' if trusted else 'other.pem') as child:
+        if trusted:
+            # Lose a session after CONNECT. Require a newly issued credential
+            # and fresh Will on the next handshake, not a cached signed token.
+            conn, _ = listener.accept()
+            with conn, context.wrap_socket(conn, server_side=True) as peer:
+                peer.settimeout(5)
+                with peer.makefile('rb') as stream:
+                    upgrade(peer, stream)
+                    connect(next(packets(stream)), started)
+                    after = int(time()) + 1
+                    while time() < after:
+                        sleep(0.02)
+                    started = time()
         conn, _ = listener.accept()
         with conn:
             conn.settimeout(5)
@@ -281,7 +304,9 @@ def forwarding(binary, context, listener):
     with socket.create_server((tls.HOST, 0)) as probe:
         port = probe.getsockname()[1]
     KEY.write_text(EXPANDED + '\n')
-    CONFIG.write_text(config(port, listener.getsockname()[1]))
+    PUBLIC_FILE.write_text(PUBLIC.lower() + '\n')
+    CONFIG.write_text(config(port, listener.getsockname()[1]).replace('      privateKeyFile:',
+        f'      publicKeyFile: {json.dumps(str(PUBLIC_FILE.resolve()))}\n      privateKeyFile:'))
     Path('mqtt.conf').write_text(f'listener {port} {tls.HOST}\nallow_anonymous true\nlog_dest stdout\n')
     with Path('mqtt.log').open('wb') as log, tls.running('mosquitto', '-c', 'mqtt.conf', '-v', stdout=log):
         logged(' running')
